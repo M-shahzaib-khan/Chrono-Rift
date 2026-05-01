@@ -20,6 +20,24 @@ volatile sig_atomic_t g_term = 0;
 
 void on_term(int) { g_term = 1; }
 
+// SIGUSR1 handler — Spec §5 stun mechanic, mirror of HIP's. Target id
+// for ASP is always an enemy (>= kMaxPlayers).
+void on_sigusr1(int) {
+    cr::GameState* gs = g_state;
+    if (!gs) return;
+    int tid = gs->stun_target_id;
+    if (tid < cr::config::kMaxPlayers) return;  // not an enemy target
+    int idx = tid - cr::config::kMaxPlayers;
+    if (idx < 0 || idx >= cr::config::kMaxEnemies) return;
+    pthread_t owner = gs->enemies[idx].owner_thread;
+    if (pthread_equal(pthread_self(), owner)) {
+        struct timespec t = { cr::config::kStunDurationSec, 0 };
+        nanosleep(&t, nullptr);
+    } else {
+        pthread_kill(owner, SIGUSR1);
+    }
+}
+
 bool install_signals() {
     struct sigaction sa;
     std::memset(&sa, 0, sizeof(sa));
@@ -27,6 +45,18 @@ bool install_signals() {
     sigemptyset(&sa.sa_mask);
     if (sigaction(SIGTERM, &sa, nullptr) != 0) return false;
     if (sigaction(SIGINT,  &sa, nullptr) != 0) return false;
+
+    struct sigaction sa2;
+    std::memset(&sa2, 0, sizeof(sa2));
+    sa2.sa_handler = on_sigusr1;
+    sigemptyset(&sa2.sa_mask);
+    if (sigaction(SIGUSR1, &sa2, nullptr) != 0) return false;
+
+    // Block SIGUSR1 in the main thread; only npc_threads unblock.
+    sigset_t mask;
+    sigemptyset(&mask);
+    sigaddset(&mask, SIGUSR1);
+    pthread_sigmask(SIG_BLOCK, &mask, nullptr);
     return true;
 }
 
@@ -69,8 +99,14 @@ void* npc_thread(void* arg) {
     e->owner_thread = pthread_self();
     e->owner_pid    = getpid();
 
+    // Unblock SIGUSR1 in this thread so stun signals can be delivered.
+    sigset_t mask;
+    sigemptyset(&mask);
+    sigaddset(&mask, SIGUSR1);
+    pthread_sigmask(SIG_UNBLOCK, &mask, nullptr);
+
     while (true) {
-        sem_wait(&e->turn_sem);
+        while (sem_wait(&e->turn_sem) != 0 && errno == EINTR) {}
         if (gs->shutdown_flag) break;
 
         cr::Action act;
@@ -109,7 +145,7 @@ void* npc_thread(void* arg) {
         }
         pthread_mutex_unlock(&gs->mtx);
 
-        sem_wait(&gs->actions.slots_free);
+        while (sem_wait(&gs->actions.slots_free) != 0 && errno == EINTR) {}
         pthread_mutex_lock(&gs->actions.mtx);
         gs->actions.ring[gs->actions.tail] = act;
         gs->actions.tail = (gs->actions.tail + 1) % cr::config::kActionBufferCap;

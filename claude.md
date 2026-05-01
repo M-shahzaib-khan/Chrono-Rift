@@ -419,7 +419,7 @@ defaults.
 | Step 4 — render thread        | ✅     | `arbiter/render.{h,cpp}`, SFML 5-panel UI at 30 Hz |
 | Step 5 — combat               | ✅     | Strike/Heal/Exhaust + death + win/lose; ASP lowest-HP AI; `rand_r` under mtx |
 | Slice 4 — inventory           | ✅     | First-fit allocator (`arbiter/inventory.h`) + UseWeapon + SwapIn + 40% drop on enemy kill + Pickup; NPC AI auto-claims pending drops; verified end-to-end with temporary 100% drop chance |
-| Slice 5 — stun mechanic       | ⏳     | SIGUSR1 handler + `nanosleep(3s)`              |
+| Slice 5 — stun mechanic       | ✅     | SIGUSR1 handler in HIP/ASP entity threads with redirect-or-`nanosleep(3s)`; signal blocked in main/reader, unblocked in entity threads; arbiter freezes stunned entities (stamina + scheduler); `lift_expired_stuns()` restores Idle after 3 sec |
 | Slice 6 — artifacts + deadlock | ⏳    | ResourceTable + wait-for + cycle DFS + forced release |
 | Slice 7 — Ultimate Ability    | ⏳     | SIGSTOP/SIGCONT to ASP + SIGALRM dispatcher    |
 | NPC respawn                   | ⏳     | Required because max enemies=9 < kKillsToWin=10 |
@@ -435,7 +435,7 @@ defaults.
 | §2      | ✅     | Arbiter sole writer; HIP per-player threads + reader; ASP per-NPC threads           | Lifecycle "close channels on defeat" trivially handled by entity state=Dead |
 | §3      | ✅     | Stamina tick + max-fill action eligibility + serial commit                         | —                                                    |
 | §4      | ✅     | shm + PROCESS_SHARED mutex + pshared sems; no pipes                                 | —                                                    |
-| §5      | ⏳     | Render-only `stunned` field exists; signal-driven pause not yet wired              | SIGUSR1 handler with `nanosleep(3s)` — slice 5       |
+| §5      | ✅     | UseWeapon with stunning weapon (Solar Core/Lunar Blade/Iron Halberd) on surviving target → arbiter `kill(target_pid, SIGUSR1)` outside mutex → HIP/ASP signal handler redirects via `pthread_kill` → target's thread `nanosleep(3s)` inline (no flag-poll); stamina frozen, lifted by scheduler check; `sem_wait` wrapped in EINTR retry | — |
 | §6      | ✅     | First-fit allocator + leftward-eviction swap-out, UseWeapon (uses weapon's damage), SwapIn (turn-cost), 40% drop on kill via `try_drop_weapon` (rand_r under mutex), Pickup ActionType + auto-claim by NPCs | Inventory rendering in SFML window (cosmetic) |
 | §7      | ⏳     | `ResourceTable` POD + wait-for matrix in shm                                       | Lock acquire/release, cycle DFS, forced release — slice 6 |
 | §8      | ⏳     | `ultimate_active`, `ultimate_resume_ns`, `npc_turn_deadline_ns` shm scratch         | SIGSTOP/SIGCONT + SIGALRM dispatcher — slice 7       |

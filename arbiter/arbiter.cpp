@@ -247,23 +247,52 @@ bool g_in_queue[cr::config::kMaxEntities] = {false};
 
 void enqueue_if_full(cr::GameState* gs, cr::Entity& e) {
     if (e.state == cr::EntityState::Dead) return;
+    if (e.state == cr::EntityState::Stunned) return;  // stunned entities cannot act
     if (e.stamina < e.max_stamina) return;
     if (g_in_queue[e.id]) return;
     g_ready_queue.push_back(e.id);
     g_in_queue[e.id] = true;
 }
 
+inline std::int64_t now_monotonic_ns() {
+    timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return (std::int64_t)ts.tv_sec * 1000000000LL + ts.tv_nsec;
+}
+
+// Lift any stuns whose 3-sec window has expired. Caller holds gs->mtx.
+void lift_expired_stuns(cr::GameState* gs) {
+    std::int64_t now = now_monotonic_ns();
+    for (int i = 0; i < gs->num_players; ++i) {
+        cr::Entity& e = gs->players[i];
+        if (e.state == cr::EntityState::Stunned && now >= e.stun_unlock_ns) {
+            e.state   = cr::EntityState::Idle;
+            e.stunned = false;
+        }
+    }
+    for (int i = 0; i < gs->num_enemies; ++i) {
+        cr::Entity& e = gs->enemies[i];
+        if (e.state == cr::EntityState::Stunned && now >= e.stun_unlock_ns) {
+            e.state   = cr::EntityState::Idle;
+            e.stunned = false;
+        }
+    }
+}
+
 int tick_and_pick(cr::GameState* gs) {
     pthread_mutex_lock(&gs->mtx);
+    lift_expired_stuns(gs);
     for (int i = 0; i < gs->num_players; ++i) {
         cr::Entity& e = gs->players[i];
         if (e.state == cr::EntityState::Dead) continue;
+        if (e.state == cr::EntityState::Stunned) continue;  // stamina frozen during stun
         e.stamina += e.speed;
         if (e.stamina > e.max_stamina) e.stamina = e.max_stamina;
     }
     for (int i = 0; i < gs->num_enemies; ++i) {
         cr::Entity& e = gs->enemies[i];
         if (e.state == cr::EntityState::Dead) continue;
+        if (e.state == cr::EntityState::Stunned) continue;
         e.stamina += e.speed;
         if (e.stamina > e.max_stamina) e.stamina = e.max_stamina;
     }
@@ -310,6 +339,7 @@ void apply_action(cr::GameState* gs, cr::Entity* e, const cr::Action& a) {
     cr::Entity* target = (a.target_id >= 0) ? entity_by_id(gs, a.target_id) : nullptr;
     int dealt = 0;
     int target_hp_after = -1;
+    pid_t stun_target_pid = 0;  // 0 = no stun fired this turn
 
     switch (a.type) {
         case cr::ActionType::Strike: {
@@ -373,6 +403,16 @@ void apply_action(cr::GameState* gs, cr::Entity* e, const cr::Action& a) {
                     } else {
                         gs->alive_players--;
                     }
+                } else if (cr::config::kWeapons[wid].stuns) {
+                    // Spec §5: stun for exactly 3 sec; signal-only delivery.
+                    target->state          = cr::EntityState::Stunned;
+                    target->stunned        = true;
+                    target->stun_unlock_ns = now_monotonic_ns()
+                        + (std::int64_t)cr::config::kStunDurationSec * 1000000000LL;
+                    gs->stun_target_id     = target->id;
+                    gs->stun_attacker_id   = e->id;
+                    stun_target_pid = (target->faction == cr::Faction::Player)
+                                      ? gs->hip_pid : gs->asp_pid;
                 }
             }
             e->stamina = 0;
@@ -428,9 +468,10 @@ void apply_action(cr::GameState* gs, cr::Entity* e, const cr::Action& a) {
     pthread_mutex_unlock(&gs->mtx);
 
     if (target_hp_after >= 0) {
-        std::printf("turn %d: %s%d %s -> id=%d (-%d) target_hp=%d  actor_sta=%d\n",
+        std::printf("turn %d: %s%d %s -> id=%d (-%d) target_hp=%d  actor_sta=%d%s\n",
                     t, faction_str(e->faction), e->id, action_name(a.type),
-                    a.target_id, dealt, target_hp_after, s);
+                    a.target_id, dealt, target_hp_after, s,
+                    stun_target_pid ? "  [STUN delivered]" : "");
     } else if (a.type == cr::ActionType::Heal) {
         std::printf("turn %d: %s%d Heal (+%d) hp=%d/%d  actor_sta=%d\n",
                     t, faction_str(e->faction), e->id, dealt, e->hp, e->max_hp, s);
@@ -442,6 +483,11 @@ void apply_action(cr::GameState* gs, cr::Entity* e, const cr::Action& a) {
                           gs->enemies_killed_total);
     if (lose) std::printf("arbiter: *** GAME OVER — all players dead ***\n");
     std::fflush(stdout);
+
+    // Deliver stun signal OUTSIDE the mutex to avoid handler-vs-lock interactions.
+    if (stun_target_pid > 0) {
+        kill(stun_target_pid, SIGUSR1);
+    }
 }
 
 void wake_all_for_shutdown(cr::GameState* gs) {
