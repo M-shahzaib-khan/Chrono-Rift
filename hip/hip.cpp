@@ -1,3 +1,248 @@
-// arbiter/arbiter.cpp
+#include "config.h"
+#include "shared.h"
+#include "input_ring.h"
+
+#include <cctype>
+#include <cerrno>
+#include <cstdio>
+#include <cstring>
+#include <ctime>
 #include <iostream>
-int main() { std::cout << "arbiter alive\n"; return 0; }
+#include <sstream>
+#include <string>
+
+#include <fcntl.h>
+#include <signal.h>
+#include <sys/mman.h>
+#include <unistd.h>
+
+namespace cr_hip {
+
+cr::GameState*        g_state = nullptr;
+volatile sig_atomic_t g_quit  = 0;
+
+InputRing g_input;
+pthread_t g_reader_tid;
+bool      g_reader_running = false;
+
+void on_int(int) { g_quit = 1; }
+
+InputToken parse_line(const std::string& line) {
+    InputToken t = {'k', -1, -1};
+    std::istringstream iss(line);
+    char cmd = 0;
+    iss >> cmd;
+    if (!iss) return t;
+    t.cmd = static_cast<char>(std::tolower(static_cast<unsigned char>(cmd)));
+    if (t.cmd == 's' || t.cmd == 'e' || t.cmd == 'w') {
+        iss >> t.arg1;
+    } else if (t.cmd == 'u') {
+        iss >> t.arg1 >> t.arg2;
+    }
+    return t;
+}
+
+void* input_reader_thread(void*) {
+    std::string line;
+    while (!g_quit && std::getline(std::cin, line)) {
+        InputToken t = parse_line(line);
+        input_ring_push(&g_input, t);
+    }
+    return nullptr;
+}
+
+bool install_signals() {
+    struct sigaction sa;
+    std::memset(&sa, 0, sizeof(sa));
+    sa.sa_handler = on_int;
+    sigemptyset(&sa.sa_mask);
+    return sigaction(SIGINT, &sa, nullptr) == 0;
+}
+
+cr::GameState* attach_segment() {
+    int fd = shm_open(cr::config::kShmName, O_RDWR, 0600);
+    if (fd < 0) {
+        std::fprintf(stderr,
+                     "hip: shm_open '%s': %s (is arbiter running?)\n",
+                     cr::config::kShmName, std::strerror(errno));
+        return nullptr;
+    }
+    void* p = mmap(nullptr, cr::config::kShmSize, PROT_READ | PROT_WRITE,
+                   MAP_SHARED, fd, 0);
+    close(fd);
+    if (p == MAP_FAILED) { perror("hip: mmap"); return nullptr; }
+    return static_cast<cr::GameState*>(p);
+}
+
+int prompt_party_size() {
+    int n = 0;
+    while (true) {
+        std::printf("hip: party size (%d-%d)? ",
+                    cr::config::kMinPlayers, cr::config::kMaxPlayers);
+        std::fflush(stdout);
+        if (!(std::cin >> n)) return -1;
+        if (n >= cr::config::kMinPlayers && n <= cr::config::kMaxPlayers) return n;
+        std::printf("hip: out of range, try again\n");
+    }
+}
+
+bool wait_phase_running(cr::GameState* gs) {
+    const timespec t = {0, 50000000L};
+    while (!g_quit && !gs->shutdown_flag) {
+        pthread_mutex_lock(&gs->mtx);
+        cr::Phase ph = gs->phase;
+        pthread_mutex_unlock(&gs->mtx);
+        if (ph == cr::Phase::Running) return true;
+        nanosleep(&t, nullptr);
+    }
+    return false;
+}
+
+struct ThreadArg {
+    cr::GameState* gs;
+    int            slot;
+};
+
+void* player_thread(void* arg) {
+    auto* a = static_cast<ThreadArg*>(arg);
+    cr::GameState* gs = a->gs;
+    cr::Entity* e = &gs->players[a->slot];
+    e->owner_thread = pthread_self();
+    e->owner_pid    = getpid();
+
+    while (true) {
+        sem_wait(&e->turn_sem);
+        if (gs->shutdown_flag) break;
+
+        std::printf("\n[ P%d turn — hp=%d/%d sta=%d ] [s N | h | k | e N | u W T | w I] (auto-Skip 2s) > ",
+                    e->id, e->hp, e->max_hp, e->stamina);
+        std::fflush(stdout);
+
+        InputToken tok = {'k', -1, -1};
+        input_ring_pop_timeout(&g_input, &tok, 2000);
+
+        cr::Action act;
+        std::memset(&act, 0, sizeof(act));
+        act.actor_id    = e->id;
+        act.target_id   = -1;
+        act.weapon_slot = -1;
+        act.swap_in_id  = -1;
+
+        switch (tok.cmd) {
+            case 's': act.type = cr::ActionType::Strike;
+                      act.target_id   = tok.arg1; break;
+            case 'h': act.type = cr::ActionType::Heal;       break;
+            case 'e': act.type = cr::ActionType::Exhaust;
+                      act.target_id   = tok.arg1; break;
+            case 'u': act.type = cr::ActionType::UseWeapon;
+                      act.weapon_slot = tok.arg1;
+                      act.target_id   = tok.arg2; break;
+            case 'w': act.type = cr::ActionType::SwapIn;
+                      act.swap_in_id  = tok.arg1; break;
+            case 'k':
+            default:  act.type = cr::ActionType::Skip;       break;
+        }
+
+        sem_wait(&gs->actions.slots_free);
+        pthread_mutex_lock(&gs->actions.mtx);
+        gs->actions.ring[gs->actions.tail] = act;
+        gs->actions.tail = (gs->actions.tail + 1) % cr::config::kActionBufferCap;
+        pthread_mutex_unlock(&gs->actions.mtx);
+        sem_post(&gs->actions.slots_used);
+
+        sem_post(&e->done_sem);
+    }
+    return nullptr;
+}
+
+}  // namespace cr_hip
+
+int main() {
+    if (!cr_hip::install_signals()) {
+        std::fprintf(stderr, "hip: sigaction failed\n");
+        return 1;
+    }
+    cr::GameState* gs = cr_hip::attach_segment();
+    if (!gs) return 1;
+    cr_hip::g_state = gs;
+
+    if (gs->magic != cr::config::kShmMagic ||
+        gs->version != cr::config::kShmVersion) {
+        std::fprintf(stderr, "hip: header mismatch\n");
+        munmap(gs, cr::config::kShmSize);
+        return 1;
+    }
+
+    pthread_mutex_lock(&gs->mtx);
+    gs->hip_pid = getpid();
+    pid_t arb = gs->arbiter_pid;
+    pthread_mutex_unlock(&gs->mtx);
+
+    std::printf("hip: attached, arbiter=%d hip=%d\n", (int)arb, (int)getpid());
+    std::fflush(stdout);
+
+    int n = cr_hip::prompt_party_size();
+    if (n < 0) {
+        std::printf("hip: input closed, exiting\n");
+        munmap(gs, cr::config::kShmSize);
+        return 0;
+    }
+    pthread_mutex_lock(&gs->mtx);
+    gs->num_players = n;
+    pthread_mutex_unlock(&gs->mtx);
+    std::printf("hip: party size set to %d, waiting for arbiter to roll world\n", n);
+    std::fflush(stdout);
+
+    if (!cr_hip::wait_phase_running(gs)) goto exit_clean;
+
+    if (!cr_hip::input_ring_init(&cr_hip::g_input)) {
+        std::fprintf(stderr, "hip: input_ring_init failed\n");
+        gs->shutdown_flag = 1;
+        goto exit_clean;
+    }
+    if (pthread_create(&cr_hip::g_reader_tid, nullptr,
+                       cr_hip::input_reader_thread, nullptr) != 0) {
+        std::fprintf(stderr, "hip: input reader thread create failed\n");
+        gs->shutdown_flag = 1;
+        goto exit_clean;
+    }
+    pthread_detach(cr_hip::g_reader_tid);
+    cr_hip::g_reader_running = true;
+
+    {
+        cr_hip::ThreadArg args[cr::config::kMaxPlayers];
+        pthread_t tids[cr::config::kMaxPlayers];
+        for (int i = 0; i < n; ++i) {
+            args[i] = { gs, i };
+            if (pthread_create(&tids[i], nullptr, cr_hip::player_thread, &args[i]) != 0) {
+                std::fprintf(stderr, "hip: pthread_create P%d failed\n", i);
+                gs->shutdown_flag = 1;
+                goto exit_clean;
+            }
+        }
+        std::printf("hip: %d player threads running (Ctrl-C to quit)\n", n);
+        std::fflush(stdout);
+
+        const timespec poll = {0, 100000000L};
+        while (!cr_hip::g_quit && !gs->shutdown_flag) {
+            nanosleep(&poll, nullptr);
+        }
+
+        if (cr_hip::g_quit && !gs->shutdown_flag && arb > 0) {
+            std::printf("hip: SIGTERM → arbiter %d\n", (int)arb);
+            std::fflush(stdout);
+            kill(arb, SIGTERM);
+        }
+
+        const timespec wait_flag = {0, 50000000L};
+        while (!gs->shutdown_flag) nanosleep(&wait_flag, nullptr);
+
+        for (int i = 0; i < n; ++i) sem_post(&gs->players[i].turn_sem);
+        for (int i = 0; i < n; ++i) pthread_join(tids[i], nullptr);
+    }
+
+exit_clean:
+    munmap(gs, cr::config::kShmSize);
+    std::printf("hip: exit ok\n");
+    return 0;
+}

@@ -9,22 +9,22 @@ LIBS = -lsfml-graphics -lsfml-window -lsfml-audio -lsfml-network -lsfml-system -
 # LIBS = -lncurses -lrt
 
 
-TARGETS = arbiter hip asp
+TARGETS = arbiter/arbiter hip/hip asp/asp
 
 
 all: clean $(TARGETS)
 	@echo Build complete.
 
 
-arbiter: arbiter/arbiter.cpp
+arbiter/arbiter: arbiter/arbiter.cpp
 	$(CXX) $(CXXFLAGS) arbiter/*.cpp -o $@ $(LIBS)
 
 
-hip: hip/hip.cpp
+hip/hip: hip/hip.cpp
 	$(CXX) $(CXXFLAGS) hip/*.cpp -o $@ $(LIBS)
 
 
-asp: asp/asp.cpp
+asp/asp: asp/asp.cpp
 	$(CXX) $(CXXFLAGS) asp/*.cpp -o $@ $(LIBS)
 
 
@@ -33,4 +33,3 @@ clean:
 
 
 .PHONY: all clean
-
