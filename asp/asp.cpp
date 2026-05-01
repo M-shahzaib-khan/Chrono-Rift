@@ -81,25 +81,30 @@ void* npc_thread(void* arg) {
         act.swap_in_id  = -1;
 
         pthread_mutex_lock(&gs->mtx);
-        int rng_pick = static_cast<int>(rand_r(&gs->rng_state) % 100u);
-        if (rng_pick < 10) {
-            act.type = cr::ActionType::Skip;
+        if (gs->pending_drops_count > 0) {
+            act.type      = cr::ActionType::Pickup;
+            act.target_id = 0;
         } else {
-            int best_id = -1;
-            int best_hp = INT_MAX;
-            for (int i = 0; i < gs->num_players; ++i) {
-                const cr::Entity& p = gs->players[i];
-                if (p.state == cr::EntityState::Dead) continue;
-                if (p.hp < best_hp) {
-                    best_hp = p.hp;
-                    best_id = p.id;
-                }
-            }
-            if (best_id >= 0) {
-                act.type      = cr::ActionType::Strike;
-                act.target_id = best_id;
-            } else {
+            int rng_pick = static_cast<int>(rand_r(&gs->rng_state) % 100u);
+            if (rng_pick < 10) {
                 act.type = cr::ActionType::Skip;
+            } else {
+                int best_id = -1;
+                int best_hp = INT_MAX;
+                for (int i = 0; i < gs->num_players; ++i) {
+                    const cr::Entity& p = gs->players[i];
+                    if (p.state == cr::EntityState::Dead) continue;
+                    if (p.hp < best_hp) {
+                        best_hp = p.hp;
+                        best_id = p.id;
+                    }
+                }
+                if (best_id >= 0) {
+                    act.type      = cr::ActionType::Strike;
+                    act.target_id = best_id;
+                } else {
+                    act.type = cr::ActionType::Skip;
+                }
             }
         }
         pthread_mutex_unlock(&gs->mtx);

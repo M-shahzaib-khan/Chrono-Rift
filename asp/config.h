@@ -20,7 +20,7 @@ namespace config {
 inline constexpr int          kRollNo     = 850;
 inline constexpr const char*  kShmName    = "/chrono_rift_850";
 inline constexpr std::uint32_t kShmMagic   = 0x43524654u;
-inline constexpr std::uint32_t kShmVersion = 2u;
+inline constexpr std::uint32_t kShmVersion = 3u;
 inline constexpr std::size_t   kShmSize    = 64u * 1024u;
 
 inline constexpr int kMinPlayers  = 1;
@@ -61,6 +61,7 @@ inline constexpr int kWeaponDropPercent = 40;
 
 inline constexpr int kActionBufferCap = 32;
 inline constexpr int kLogRingCap      = 64;
+inline constexpr int kMaxPendingDrops = 8;
 
 enum WeaponId : int {
     kSolarCore = 0,

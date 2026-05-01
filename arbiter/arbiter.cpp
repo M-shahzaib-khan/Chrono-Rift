@@ -1,6 +1,7 @@
 #include "config.h"
 #include "shared.h"
 #include "render.h"
+#include "inventory.h"
 
 #include <cerrno>
 #include <climits>
@@ -109,8 +110,39 @@ const char* action_name(cr::ActionType t) {
         case cr::ActionType::SwapIn:    return "SwapIn";
         case cr::ActionType::Heal:      return "Heal";
         case cr::ActionType::Skip:      return "Skip";
+        case cr::ActionType::Pickup:    return "Pickup";
         default:                        return "?";
     }
+}
+
+// Try to enqueue a weapon drop. Caller holds gs->mtx.
+bool try_drop_weapon(cr::GameState* gs, int killed_entity_id) {
+    int roll = static_cast<int>(rand_r(&gs->rng_state) % 100u);
+    if (roll >= cr::config::kWeaponDropPercent) return false;
+
+    if (gs->pending_drops_count >= cr::config::kMaxPendingDrops) return false;
+
+    int wid = static_cast<int>(rand_r(&gs->rng_state) % cr::config::kWeaponCount);
+    cr::PendingDrop& d = gs->pending_drops[gs->pending_drops_count++];
+    d.weapon_id    = wid;
+    d.turn_dropped = gs->turn;
+    d.killed_id    = killed_entity_id;
+    std::fprintf(stderr, "    >>> drop! id=%d -> '%s' (%d slots, %d dmg) -- pending=%d\n",
+                 killed_entity_id, cr::config::kWeapons[wid].name,
+                 cr::config::kWeapons[wid].slot_size,
+                 cr::config::kWeapons[wid].damage,
+                 gs->pending_drops_count);
+    std::fflush(stderr);
+    return true;
+}
+
+// Remove pending_drops[idx], shifting remaining entries down. Caller holds mtx.
+void remove_pending_drop(cr::GameState* gs, int idx) {
+    if (idx < 0 || idx >= gs->pending_drops_count) return;
+    for (int i = idx; i < gs->pending_drops_count - 1; ++i) {
+        gs->pending_drops[i] = gs->pending_drops[i + 1];
+    }
+    gs->pending_drops_count--;
 }
 
 bool wait_for(cr::GameState* gs, bool (*cond)(cr::GameState*)) {
@@ -160,6 +192,8 @@ void roll_world(cr::GameState* gs) {
         e.speed       = cr::config::kPlayerSpeedNum / gs->num_players;
         e.max_stamina = cr::config::kPlayerMaxStamina;
         e.stamina     = 0;
+        inventory_init(&e.inventory);
+        pthread_mutex_init(&e.inventory.mtx, nullptr);
         sem_init(&e.turn_sem, 1, 0);
         sem_init(&e.done_sem, 1, 0);
     }
@@ -179,9 +213,13 @@ void roll_world(cr::GameState* gs) {
                       + std::rand() % (cr::config::kEnemySpeedHi - cr::config::kEnemySpeedLo + 1);
         e.max_stamina = cr::config::kEnemyMaxStamina;
         e.stamina     = 0;
+        inventory_init(&e.inventory);
+        pthread_mutex_init(&e.inventory.mtx, nullptr);
         sem_init(&e.turn_sem, 1, 0);
         sem_init(&e.done_sem, 1, 0);
     }
+
+    gs->pending_drops_count = 0;
 
     gs->alive_players = gs->num_players;
     gs->alive_enemies = gs->num_enemies;
@@ -231,12 +269,19 @@ int tick_and_pick(cr::GameState* gs) {
     }
     for (int i = 0; i < gs->num_players; ++i) enqueue_if_full(gs, gs->players[i]);
     for (int i = 0; i < gs->num_enemies; ++i) enqueue_if_full(gs, gs->enemies[i]);
-    pthread_mutex_unlock(&gs->mtx);
 
-    if (g_ready_queue.empty()) return -1;
-    int id = g_ready_queue.front();
-    g_ready_queue.pop_front();
-    g_in_queue[id] = false;
+    int id = -1;
+    while (!g_ready_queue.empty()) {
+        int candidate = g_ready_queue.front();
+        g_ready_queue.pop_front();
+        g_in_queue[candidate] = false;
+        cr::Entity* ent = entity_by_id(gs, candidate);
+        if (ent && ent->state != cr::EntityState::Dead) {
+            id = candidate;
+            break;
+        }
+    }
+    pthread_mutex_unlock(&gs->mtx);
     return id;
 }
 
@@ -279,6 +324,7 @@ void apply_action(cr::GameState* gs, cr::Entity* e, const cr::Action& a) {
                     if (target->faction == cr::Faction::Enemy) {
                         gs->alive_enemies--;
                         gs->enemies_killed_total++;
+                        try_drop_weapon(gs, target->id);
                     } else {
                         gs->alive_players--;
                     }
@@ -308,8 +354,50 @@ void apply_action(cr::GameState* gs, cr::Entity* e, const cr::Action& a) {
         case cr::ActionType::Skip:
             e->stamina = e->max_stamina * cr::config::kSkipStaminaPct / 100;
             break;
-        case cr::ActionType::UseWeapon:
-        case cr::ActionType::SwapIn:
+        case cr::ActionType::UseWeapon: {
+            int slot = a.weapon_slot;
+            int wid  = (slot >= 0 && slot < cr::config::kInventorySlots)
+                       ? e->inventory.slots[slot] : -1;
+            if (wid >= 0 && target && target->state != cr::EntityState::Dead) {
+                int dmg = cr::config::kWeapons[wid].damage;
+                target->hp -= dmg;
+                if (target->hp < 0) target->hp = 0;
+                dealt = dmg;
+                target_hp_after = target->hp;
+                if (target->hp == 0) {
+                    target->state = cr::EntityState::Dead;
+                    if (target->faction == cr::Faction::Enemy) {
+                        gs->alive_enemies--;
+                        gs->enemies_killed_total++;
+                        try_drop_weapon(gs, target->id);
+                    } else {
+                        gs->alive_players--;
+                    }
+                }
+            }
+            e->stamina = 0;
+            break;
+        }
+        case cr::ActionType::SwapIn: {
+            int new_slot = swap_in_from_long_term(&e->inventory, a.swap_in_id);
+            dealt = (new_slot >= 0) ? new_slot : -1;
+            e->stamina = 0;
+            break;
+        }
+        case cr::ActionType::Pickup: {
+            int idx = a.target_id;
+            if (idx == -1 && gs->pending_drops_count > 0) idx = 0;  // first available
+            if (idx >= 0 && idx < gs->pending_drops_count) {
+                int wid  = gs->pending_drops[idx].weapon_id;
+                int slot = allocate_or_swap(&e->inventory, wid);
+                if (slot >= 0) {
+                    dealt = wid;
+                    remove_pending_drop(gs, idx);
+                }
+            }
+            e->stamina = 0;
+            break;
+        }
         default:
             e->stamina = 0;
             break;

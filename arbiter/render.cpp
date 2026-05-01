@@ -58,6 +58,7 @@ const char* action_str(cr::ActionType t) {
         case cr::ActionType::SwapIn:    return "SwapIn";
         case cr::ActionType::Heal:      return "Heal";
         case cr::ActionType::Skip:      return "Skip";
+        case cr::ActionType::Pickup:    return "Pickup";
     }
     return "?";
 }

@@ -418,7 +418,7 @@ defaults.
 | Step 3 — shm v2 layout        | ✅     | `LogEntry log[64]` + `npc_turn_deadline_ns`, version=2 |
 | Step 4 — render thread        | ✅     | `arbiter/render.{h,cpp}`, SFML 5-panel UI at 30 Hz |
 | Step 5 — combat               | ✅     | Strike/Heal/Exhaust + death + win/lose; ASP lowest-HP AI; `rand_r` under mtx |
-| Slice 4 — inventory           | ⏳     | First-fit allocator + UseWeapon + SwapIn + drops |
+| Slice 4 — inventory           | ✅     | First-fit allocator (`arbiter/inventory.h`) + UseWeapon + SwapIn + 40% drop on enemy kill + Pickup; NPC AI auto-claims pending drops; verified end-to-end with temporary 100% drop chance |
 | Slice 5 — stun mechanic       | ⏳     | SIGUSR1 handler + `nanosleep(3s)`              |
 | Slice 6 — artifacts + deadlock | ⏳    | ResourceTable + wait-for + cycle DFS + forced release |
 | Slice 7 — Ultimate Ability    | ⏳     | SIGSTOP/SIGCONT to ASP + SIGALRM dispatcher    |
@@ -436,12 +436,12 @@ defaults.
 | §3      | ✅     | Stamina tick + max-fill action eligibility + serial commit                         | —                                                    |
 | §4      | ✅     | shm + PROCESS_SHARED mutex + pshared sems; no pipes                                 | —                                                    |
 | §5      | ⏳     | Render-only `stunned` field exists; signal-driven pause not yet wired              | SIGUSR1 handler with `nanosleep(3s)` — slice 5       |
-| §6      | ⏳     | `Inventory` POD + 20 slots + 64-slot long-term in shm                               | Allocator, drops, UseWeapon, SwapIn — slice 4        |
+| §6      | ✅     | First-fit allocator + leftward-eviction swap-out, UseWeapon (uses weapon's damage), SwapIn (turn-cost), 40% drop on kill via `try_drop_weapon` (rand_r under mutex), Pickup ActionType + auto-claim by NPCs | Inventory rendering in SFML window (cosmetic) |
 | §7      | ⏳     | `ResourceTable` POD + wait-for matrix in shm                                       | Lock acquire/release, cycle DFS, forced release — slice 6 |
 | §8      | ⏳     | `ultimate_active`, `ultimate_resume_ns`, `npc_turn_deadline_ns` shm scratch         | SIGSTOP/SIGCONT + SIGALRM dispatcher — slice 7       |
 | §9      | ✅     | Render thread, SFML window, HP/stamina bars, action log                            | Sprites/background swap when assets arrive (cosmetic) |
 | §10 stats | ✅   | All formulas in `config.h` with `static_assert`s; world rolls correctly             | —                                                    |
-| §10 actions | ⚠️ | Strike/Heal/Skip/Exhaust applied; UseWeapon/SwapIn route through `apply_action` as no-op | Real UseWeapon/SwapIn semantics — slice 4         |
+| §10 actions | ✅ | Strike/Heal/Skip/Exhaust + UseWeapon (weapon-damage Strike) + SwapIn + new Pickup action; NPC actions Strike/Skip/Pickup | — |
 | §10 win/lose | ✅ | `enemies_killed_total >= 10` win; `alive_players == 0` lose; SIGTERM quit        | NPC respawn so 10 kills is reachable                 |
 | §11     | ⏸     | Architecture supports it; not yet pursued                                          | Optional bonus                                        |
 | Docker  | ✅     | Dockerfile + requirements.txt + Makefile + correct folder layout                    | One justified Makefile deviation (binary location)    |

@@ -29,7 +29,8 @@ enum class ActionType : std::uint8_t {
     UseWeapon,
     SwapIn,
     Heal,
-    Skip
+    Skip,
+    Pickup
 };
 
 struct Action {
@@ -105,6 +106,12 @@ struct LogEntry {
     int           value;
 };
 
+struct PendingDrop {
+    int weapon_id;    // index into cr::config::kWeapons; -1 = slot empty
+    int turn_dropped;
+    int killed_id;    // entity id of the enemy that died (logging only)
+};
+
 struct GameState {
     std::uint32_t magic;
     std::uint32_t version;
@@ -139,6 +146,9 @@ struct GameState {
     int          log_head;
     int          log_tail;
 
+    PendingDrop  pending_drops[cr::config::kMaxPendingDrops];
+    int          pending_drops_count;
+
     std::int64_t npc_turn_deadline_ns;
 
     sem_t                 render_ready;
@@ -154,6 +164,7 @@ static_assert(std::is_standard_layout_v<ActionBuffer>);
 static_assert(std::is_standard_layout_v<ArtifactRow>);
 static_assert(std::is_standard_layout_v<ResourceTable>);
 static_assert(std::is_standard_layout_v<LogEntry>);
+static_assert(std::is_standard_layout_v<PendingDrop>);
 static_assert(std::is_standard_layout_v<GameState>);
 
 static_assert(sizeof(GameState) <= cr::config::kShmSize);
