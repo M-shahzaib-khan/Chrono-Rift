@@ -14,6 +14,7 @@ namespace cr_arb {
 namespace {
 
 const char* kFontCandidates[] = {
+    "assets/ui/font.ttf",                                    // Chrono Trigger font (preferred)
     "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf",
     "/usr/share/fonts/TTF/DejaVuSans.ttf",
     "/usr/share/fonts/dejavu/DejaVuSans.ttf",
@@ -27,6 +28,41 @@ bool load_font(sf::Font& font) {
         if (font.loadFromFile(*p)) return true;
     }
     return false;
+}
+
+struct Assets {
+    sf::Texture bg;
+    sf::Texture player[cr::config::kMaxPlayers];
+    sf::Texture enemy[3];   // m1, m2, m3 cycled
+    sf::Texture cursor;
+    bool        bg_ok      = false;
+    bool        player_ok  = false;  // all four loaded
+    bool        enemy_ok   = false;  // all three loaded
+    bool        cursor_ok  = false;
+};
+
+bool load_assets(Assets& a) {
+    a.bg_ok      = a.bg.loadFromFile("assets/bg/arena.png");
+    a.cursor_ok  = a.cursor.loadFromFile("assets/ui/cursor.png");
+
+    a.player_ok = true;
+    a.player_ok &= a.player[0].loadFromFile("assets/players/p0.png");
+    a.player_ok &= a.player[1].loadFromFile("assets/players/p1.png");
+    a.player_ok &= a.player[2].loadFromFile("assets/players/p2.png");
+    a.player_ok &= a.player[3].loadFromFile("assets/players/p3.png");
+
+    a.enemy_ok = true;
+    a.enemy_ok &= a.enemy[0].loadFromFile("assets/enemies/m1.png");
+    a.enemy_ok &= a.enemy[1].loadFromFile("assets/enemies/m2.png");
+    a.enemy_ok &= a.enemy[2].loadFromFile("assets/enemies/m3.png");
+
+    // Pixel-art look: don't smooth on upscale.
+    for (auto* t : {&a.bg, &a.cursor,
+                    &a.player[0], &a.player[1], &a.player[2], &a.player[3],
+                    &a.enemy[0], &a.enemy[1], &a.enemy[2]}) {
+        t->setSmooth(false);
+    }
+    return a.bg_ok || a.player_ok || a.enemy_ok;
 }
 
 const char* phase_str(cr::Phase p) {
@@ -137,22 +173,56 @@ sf::Color hp_color(int hp, int max) {
 }
 
 void draw_entity_box(sf::RenderTarget& w, sf::Font& f, bool has_font,
-                     const cr::Entity& e, float x, float y, bool is_player) {
-    sf::Color fill = e.state == cr::EntityState::Dead
-        ? sf::Color(80, 80, 80)
-        : (is_player ? sf::Color(60, 100, 220) : sf::Color(200, 60, 60));
-    sf::Color outline = sf::Color::Black;
-    float thick = 1.f;
-    if (e.state == cr::EntityState::Stunned) {
-        outline = sf::Color(180, 60, 220);
-        thick = 3.f;
+                     const Assets& assets,
+                     const cr::Entity& e, float x, float y, bool is_player,
+                     int idx_in_faction) {
+    bool drew_sprite = false;
+    if (is_player && assets.player_ok && idx_in_faction >= 0
+        && idx_in_faction < cr::config::kMaxPlayers) {
+        sf::Sprite spr(assets.player[idx_in_faction]);
+        sf::FloatRect b = spr.getLocalBounds();
+        if (b.width > 0 && b.height > 0) {
+            spr.setScale(60.f / b.width, 60.f / b.height);
+        }
+        spr.setPosition(x, y);
+        if (e.state == cr::EntityState::Dead) {
+            spr.setColor(sf::Color(120, 120, 120));  // desaturate
+        }
+        w.draw(spr);
+        drew_sprite = true;
+    } else if (!is_player && assets.enemy_ok && idx_in_faction >= 0) {
+        sf::Sprite spr(assets.enemy[idx_in_faction % 3]);
+        sf::FloatRect b = spr.getLocalBounds();
+        if (b.width > 0 && b.height > 0) {
+            spr.setScale(60.f / b.width, 60.f / b.height);
+        }
+        spr.setPosition(x, y);
+        if (e.state == cr::EntityState::Dead) {
+            spr.setColor(sf::Color(120, 120, 120));
+        }
+        w.draw(spr);
+        drew_sprite = true;
     }
-    draw_rect(w, x, y, 60, 60, fill, outline, thick);
+
+    if (!drew_sprite) {
+        // Fallback: colored rectangle
+        sf::Color fill = e.state == cr::EntityState::Dead
+            ? sf::Color(80, 80, 80)
+            : (is_player ? sf::Color(60, 100, 220) : sf::Color(200, 60, 60));
+        draw_rect(w, x, y, 60, 60, fill);
+    }
+
+    // Stunned: thick purple border on top
+    if (e.state == cr::EntityState::Stunned) {
+        draw_rect(w, x, y, 60, 60, sf::Color::Transparent, sf::Color(180, 60, 220), 3.f);
+    } else {
+        draw_rect(w, x, y, 60, 60, sf::Color::Transparent, sf::Color::Black, 1.f);
+    }
 
     if (has_font) {
         char buf[16];
         std::snprintf(buf, sizeof(buf), "%s%d", is_player ? "P" : "E", e.id);
-        draw_text(w, f, buf, x + 4, y + 4, 14);
+        draw_text(w, f, buf, x + 4, y + 4, 14, sf::Color::Yellow);
     }
 
     draw_bar(w, x, y + 64, 60, 5, e.hp,      e.max_hp,      hp_color(e.hp, e.max_hp));
@@ -186,19 +256,30 @@ void draw_header(sf::RenderTarget& w, sf::Font& f, const Snapshot& s) {
 }
 
 void draw_arena(sf::RenderTarget& w, sf::Font& f, bool has_font,
-                const Snapshot& s) {
-    draw_rect(w, 0, 56, 880, 360, sf::Color(15, 15, 22));
-    if (has_font) draw_text(w, f, "ARENA", 8, 60, 14, sf::Color(140, 140, 180));
+                const Assets& assets, const Snapshot& s) {
+    // Background: stretched forest map fills the arena panel.
+    if (assets.bg_ok) {
+        sf::Sprite bg(assets.bg);
+        sf::FloatRect b = bg.getLocalBounds();
+        if (b.width > 0 && b.height > 0) {
+            bg.setScale(880.f / b.width, 360.f / b.height);
+        }
+        bg.setPosition(0, 56);
+        w.draw(bg);
+    } else {
+        draw_rect(w, 0, 56, 880, 360, sf::Color(15, 15, 22));
+    }
+    if (has_font) draw_text(w, f, "ARENA", 8, 60, 14, sf::Color(255, 255, 180));
 
     for (int i = 0; i < s.num_players; ++i) {
         float x = 60 + i * 120;
         float y = 200;
-        draw_entity_box(w, f, has_font, s.players[i], x, y, true);
+        draw_entity_box(w, f, has_font, assets, s.players[i], x, y, true, i);
     }
     for (int i = 0; i < s.num_enemies; ++i) {
         float x = 60 + i * 90;
         float y = 320;
-        draw_entity_box(w, f, has_font, s.enemies[i], x, y, false);
+        draw_entity_box(w, f, has_font, assets, s.enemies[i], x, y, false, i);
     }
 }
 
@@ -305,8 +386,15 @@ void* render_thread(void* arg) {
     sf::Font font;
     bool has_font = load_font(font);
     if (!has_font) {
-        std::fprintf(stderr, "render: warning — no system font found, text disabled\n");
+        std::fprintf(stderr, "render: warning — no font found, text disabled\n");
     }
+
+    Assets assets;
+    bool any_assets = load_assets(assets);
+    std::fprintf(stderr,
+                 "render: assets bg=%d players=%d enemies=%d cursor=%d\n",
+                 assets.bg_ok, assets.player_ok, assets.enemy_ok, assets.cursor_ok);
+    (void)any_assets;
 
     Snapshot snap;
     std::memset(&snap, 0, sizeof(snap));
@@ -325,11 +413,11 @@ void* render_thread(void* arg) {
         window.clear(sf::Color(8, 8, 12));
         if (has_font) {
             draw_header(window, font, snap);
-            draw_arena(window, font, has_font, snap);
+            draw_arena(window, font, has_font, assets, snap);
             draw_side(window, font, snap);
             draw_status_and_log(window, font, snap);
         } else {
-            draw_arena(window, font, has_font, snap);
+            draw_arena(window, font, has_font, assets, snap);
         }
         window.display();
     }
