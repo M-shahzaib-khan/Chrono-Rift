@@ -13,8 +13,15 @@ namespace cr_arb {
 
 namespace {
 
+const char* kAssetPrefixes[] = {
+    "assets/",                       // CWD = project root (canonical)
+    "../assets/",                    // CWD = arbiter/, hip/, or asp/
+    "./assets/",
+    "arbiter/assets/",               // CWD = parent of project root
+    nullptr,
+};
+
 const char* kFontCandidates[] = {
-    "assets/ui/font.ttf",                                    // Chrono Trigger font (preferred)
     "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf",
     "/usr/share/fonts/TTF/DejaVuSans.ttf",
     "/usr/share/fonts/dejavu/DejaVuSans.ttf",
@@ -23,7 +30,11 @@ const char* kFontCandidates[] = {
     nullptr,
 };
 
-bool load_font(sf::Font& font) {
+bool load_font(sf::Font& font, const char* asset_prefix) {
+    if (asset_prefix) {
+        std::string p = std::string(asset_prefix) + "ui/font.ttf";
+        if (font.loadFromFile(p)) return true;
+    }
     for (const char** p = kFontCandidates; *p; ++p) {
         if (font.loadFromFile(*p)) return true;
     }
@@ -39,24 +50,51 @@ struct Assets {
     bool        player_ok  = false;  // all four loaded
     bool        enemy_ok   = false;  // all three loaded
     bool        cursor_ok  = false;
+    const char* prefix     = nullptr;
 };
 
+// Probe candidate prefixes by trying to load the bg; whichever one wins
+// is reused for every other asset. Lets the binary work regardless of
+// whether the user runs from project root, from arbiter/, or anywhere
+// else with a reasonable relationship to assets/.
+const char* discover_asset_prefix() {
+    for (const char** p = kAssetPrefixes; *p; ++p) {
+        sf::Texture probe;
+        if (probe.loadFromFile(std::string(*p) + "bg/arena.png")) return *p;
+    }
+    return nullptr;
+}
+
 bool load_assets(Assets& a) {
-    a.bg_ok      = a.bg.loadFromFile("assets/bg/arena.png");
-    a.cursor_ok  = a.cursor.loadFromFile("assets/ui/cursor.png");
+    a.prefix = discover_asset_prefix();
+    if (!a.prefix) {
+        std::fprintf(stderr,
+            "render: no assets/ folder found in any candidate prefix; falling back to colored squares.\n"
+            "        run the binary from the project root (e.g. ./arbiter/arbiter), or place assets/\n"
+            "        under one of: %s, %s, %s\n",
+            kAssetPrefixes[0], kAssetPrefixes[1], kAssetPrefixes[2]);
+        return false;
+    }
+    std::fprintf(stderr, "render: assets prefix = '%s'\n", a.prefix);
+
+    auto path = [&](const char* tail) {
+        return std::string(a.prefix) + tail;
+    };
+
+    a.bg_ok     = a.bg.loadFromFile(path("bg/arena.png"));
+    a.cursor_ok = a.cursor.loadFromFile(path("ui/cursor.png"));
 
     a.player_ok = true;
-    a.player_ok &= a.player[0].loadFromFile("assets/players/p0.png");
-    a.player_ok &= a.player[1].loadFromFile("assets/players/p1.png");
-    a.player_ok &= a.player[2].loadFromFile("assets/players/p2.png");
-    a.player_ok &= a.player[3].loadFromFile("assets/players/p3.png");
+    a.player_ok &= a.player[0].loadFromFile(path("players/p0.png"));
+    a.player_ok &= a.player[1].loadFromFile(path("players/p1.png"));
+    a.player_ok &= a.player[2].loadFromFile(path("players/p2.png"));
+    a.player_ok &= a.player[3].loadFromFile(path("players/p3.png"));
 
     a.enemy_ok = true;
-    a.enemy_ok &= a.enemy[0].loadFromFile("assets/enemies/m1.png");
-    a.enemy_ok &= a.enemy[1].loadFromFile("assets/enemies/m2.png");
-    a.enemy_ok &= a.enemy[2].loadFromFile("assets/enemies/m3.png");
+    a.enemy_ok &= a.enemy[0].loadFromFile(path("enemies/m1.png"));
+    a.enemy_ok &= a.enemy[1].loadFromFile(path("enemies/m2.png"));
+    a.enemy_ok &= a.enemy[2].loadFromFile(path("enemies/m3.png"));
 
-    // Pixel-art look: don't smooth on upscale.
     for (auto* t : {&a.bg, &a.cursor,
                     &a.player[0], &a.player[1], &a.player[2], &a.player[3],
                     &a.enemy[0], &a.enemy[1], &a.enemy[2]}) {
@@ -383,18 +421,18 @@ void* render_thread(void* arg) {
     sf::RenderWindow window(sf::VideoMode(1280, 720), "Chrono Rift");
     window.setFramerateLimit(30);
 
-    sf::Font font;
-    bool has_font = load_font(font);
-    if (!has_font) {
-        std::fprintf(stderr, "render: warning — no font found, text disabled\n");
-    }
-
     Assets assets;
     bool any_assets = load_assets(assets);
     std::fprintf(stderr,
                  "render: assets bg=%d players=%d enemies=%d cursor=%d\n",
                  assets.bg_ok, assets.player_ok, assets.enemy_ok, assets.cursor_ok);
     (void)any_assets;
+
+    sf::Font font;
+    bool has_font = load_font(font, assets.prefix);
+    if (!has_font) {
+        std::fprintf(stderr, "render: warning — no font found, text disabled\n");
+    }
 
     Snapshot snap;
     std::memset(&snap, 0, sizeof(snap));
