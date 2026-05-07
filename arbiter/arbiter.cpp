@@ -886,6 +886,11 @@ void destroy_state(cr::GameState* gs) {
 }  // namespace cr_arb
 
 int main() {
+    // Line-buffered stdout so log lines reach the terminal promptly
+    // without per-print fflush() calls littering the scheduler hot path.
+    std::setvbuf(stdout, nullptr, _IOLBF, 0);
+    std::setvbuf(stderr, nullptr, _IONBF, 0);
+
     if (!cr_arb::install_signals()) {
         std::fprintf(stderr, "arbiter: sigaction failed\n");
         return 1;

@@ -4,6 +4,7 @@
 #include <SFML/Graphics.hpp>
 
 #include <algorithm>
+#include <cmath>
 #include <cstdio>
 #include <cstring>
 #include <ctime>
@@ -140,19 +141,36 @@ const char* action_str(cr::ActionType t) {
 }
 
 struct Snapshot {
-    cr::Phase    phase;
-    int          turn;
-    int          num_players;
-    int          num_enemies;
-    int          alive_players;
-    int          alive_enemies;
-    int          enemies_killed_total;
-    cr::Entity   players[cr::config::kMaxPlayers];
-    cr::Entity   enemies[cr::config::kMaxEnemies];
-    cr::LogEntry log[cr::config::kLogRingCap];
-    int          log_head;
-    int          log_tail;
+    cr::Phase     phase;
+    int           turn;
+    int           num_players;
+    int           num_enemies;
+    int           alive_players;
+    int           alive_enemies;
+    int           enemies_killed_total;
+    cr::Entity    players[cr::config::kMaxPlayers];
+    cr::Entity    enemies[cr::config::kMaxEnemies];
+    cr::LogEntry  log[cr::config::kLogRingCap];
+    int           log_head;
+    int           log_tail;
+
+    // Slice 6/7 additions for UI:
+    int           art_holder[cr::config::kArtifactCount];   // -1 = free / -2 = absent
+    int           art_waiters[cr::config::kArtifactCount];  // queue length
+    bool          ultimate_active;
+    std::int64_t  ultimate_resume_ns;
+    int           eclipse_spawn_turn;
+
+    // Drops shelf:
+    cr::PendingDrop pending_drops[cr::config::kMaxPendingDrops];
+    int             pending_drops_count;
 };
+
+inline std::int64_t now_monotonic_ns_ui() {
+    timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return (std::int64_t)ts.tv_sec * 1000000000LL + ts.tv_nsec;
+}
 
 void take_snapshot(cr::GameState* gs, Snapshot* s) {
     pthread_mutex_lock(&gs->mtx);
@@ -168,7 +186,25 @@ void take_snapshot(cr::GameState* gs, Snapshot* s) {
     std::memcpy(s->log,     gs->log,     sizeof(s->log));
     s->log_head             = gs->log_head;
     s->log_tail             = gs->log_tail;
+    s->ultimate_active      = gs->ultimate_active;
+    s->ultimate_resume_ns   = gs->ultimate_resume_ns;
+    s->eclipse_spawn_turn   = gs->eclipse_spawn_turn;
+    std::memcpy(s->pending_drops, gs->pending_drops, sizeof(s->pending_drops));
+    s->pending_drops_count  = gs->pending_drops_count;
     pthread_mutex_unlock(&gs->mtx);
+
+    pthread_mutex_lock(&gs->resources.mtx);
+    for (int i = 0; i < cr::config::kArtifactCount; ++i) {
+        const auto& row = gs->resources.rows[i];
+        if (!row.present) {
+            s->art_holder[i]  = -2;
+            s->art_waiters[i] = 0;
+        } else {
+            s->art_holder[i]  = row.held_by;
+            s->art_waiters[i] = row.wait_count;
+        }
+    }
+    pthread_mutex_unlock(&gs->resources.mtx);
 }
 
 void draw_text(sf::RenderTarget& w, sf::Font& f, const std::string& s,
@@ -252,9 +288,18 @@ void draw_entity_box(sf::RenderTarget& w, sf::Font& f, bool has_font,
         draw_rect(w, x, y, 60, 60, fill);
     }
 
-    // Stunned: thick purple border on top
+    // Stunned: thick purple border + countdown
     if (e.state == cr::EntityState::Stunned) {
         draw_rect(w, x, y, 60, 60, sf::Color::Transparent, sf::Color(180, 60, 220), 3.f);
+        if (has_font) {
+            std::int64_t now = now_monotonic_ns_ui();
+            std::int64_t rem_ns = e.stun_unlock_ns - now;
+            if (rem_ns < 0) rem_ns = 0;
+            int rem_sec = (int)((rem_ns + 999999999LL) / 1000000000LL);
+            char sbuf[16];
+            std::snprintf(sbuf, sizeof(sbuf), "stun %ds", rem_sec);
+            draw_text(w, f, sbuf, x + 4, y + 30, 12, sf::Color(220, 160, 240));
+        }
     } else {
         draw_rect(w, x, y, 60, 60, sf::Color::Transparent, sf::Color::Black, 1.f);
     }
@@ -282,7 +327,8 @@ void draw_entity_box(sf::RenderTarget& w, sf::Font& f, bool has_font,
     }
 }
 
-void draw_header(sf::RenderTarget& w, sf::Font& f, const Snapshot& s) {
+void draw_header(sf::RenderTarget& w, sf::Font& f, const Snapshot& s,
+                 float fps) {
     draw_rect(w, 0, 0, 1280, 56, sf::Color(20, 20, 30));
     char buf[160];
     std::snprintf(buf, sizeof(buf), "CHRONO RIFT   Turn %d   Phase: %s",
@@ -293,6 +339,79 @@ void draw_header(sf::RenderTarget& w, sf::Font& f, const Snapshot& s) {
                   s.alive_players, s.num_players,
                   s.enemies_killed_total, cr::config::kKillsToWin);
     draw_text(w, f, buf, 12, 34, 14, sf::Color(180, 180, 200));
+
+    char fpsbuf[32];
+    std::snprintf(fpsbuf, sizeof(fpsbuf), "%5.1f fps", fps);
+    draw_text(w, f, fpsbuf, 1180, 12, 14, sf::Color(120, 220, 120));
+}
+
+// Per-weapon-id 1-letter abbreviation for the inventory grid.
+const char* weapon_abbrev(int wid) {
+    switch (wid) {
+        case 0: return "S";  // Solar Core
+        case 1: return "L";  // Lunar Blade
+        case 2: return "I";  // Iron Halberd
+        case 3: return "V";  // Venom Dagger
+        case 4: return "T";  // Thunderstaff
+        case 5: return "O";  // Obsidian Axe
+        case 6: return "F";  // Frostbow
+        case 7: return "p";  // Splinter Stick (small piece)
+        default: return ".";
+    }
+}
+
+sf::Color weapon_color(int wid) {
+    switch (wid) {
+        case 0: return sf::Color(255, 200,  60);  // Solar Core
+        case 1: return sf::Color( 80, 120, 220);  // Lunar Blade
+        case 2: return sf::Color(180, 180, 180);  // Iron Halberd
+        case 3: return sf::Color( 60, 200,  80);  // Venom Dagger
+        case 4: return sf::Color(220, 220,  60);  // Thunderstaff
+        case 5: return sf::Color( 60,  60,  80);  // Obsidian Axe
+        case 6: return sf::Color(120, 200, 240);  // Frostbow
+        case 7: return sf::Color(180, 140,  80);  // Splinter Stick
+        default: return sf::Color(40, 40, 50);
+    }
+}
+
+void draw_inventory_strip(sf::RenderTarget& w, sf::Font& f, bool has_font,
+                          const Snapshot& s) {
+    const int x0 = 12, y0 = 384, sw = 18, sh = 22;
+    if (has_font) draw_text(w, f, "P0 INV", x0, y0 - 16, 12,
+                            sf::Color(180, 180, 200));
+    if (s.num_players <= 0) return;
+    const cr::Entity& p = s.players[0];
+    for (int i = 0; i < cr::config::kInventorySlots; ++i) {
+        int wid = p.inventory.slots[i];
+        sf::Color fill = (wid >= 0) ? weapon_color(wid) : sf::Color(28, 28, 38);
+        draw_rect(w, x0 + i * sw, y0, sw - 1, sh, fill,
+                  sf::Color(80, 80, 100), 1.f);
+        if (wid >= 0 && has_font) {
+            draw_text(w, f, weapon_abbrev(wid),
+                      x0 + i * sw + 5, y0 + 2, 12,
+                      sf::Color(20, 20, 30));
+        }
+    }
+}
+
+void draw_pending_drops_shelf(sf::RenderTarget& w, sf::Font& f, bool has_font,
+                              const Snapshot& s) {
+    if (s.pending_drops_count <= 0) return;
+    const int x0 = 12, y0 = 60, sw = 28, sh = 28;
+    if (has_font) draw_text(w, f, "DROPS:", x0, y0 + 6, 13,
+                            sf::Color(255, 230, 100));
+    for (int i = 0; i < s.pending_drops_count
+                  && i < cr::config::kMaxPendingDrops; ++i) {
+        int wid = s.pending_drops[i].weapon_id;
+        sf::Color fill = weapon_color(wid);
+        draw_rect(w, x0 + 60 + i * sw, y0 + 4, sw - 2, sh, fill,
+                  sf::Color(255, 230, 100), 2.f);
+        if (has_font) {
+            draw_text(w, f, weapon_abbrev(wid),
+                      x0 + 60 + i * sw + 8, y0 + 8, 14,
+                      sf::Color(20, 20, 30));
+        }
+    }
 }
 
 void draw_arena(sf::RenderTarget& w, sf::Font& f, bool has_font,
@@ -358,9 +477,65 @@ void draw_side(sf::RenderTarget& w, sf::Font& f, const Snapshot& s) {
     static const char* art_names[] = { "Solar Core", "Lunar Blade", "Eclipse Relic" };
     for (int i = 0; i < 3; ++i) {
         char buf[64];
-        std::snprintf(buf, sizeof(buf), "%-13s : (not impl yet)", art_names[i]);
-        draw_text(w, f, buf, 900, 268 + i * 22, 14, sf::Color(160, 160, 180));
+        sf::Color col = sf::Color(160, 160, 180);
+        if (s.art_holder[i] == -2) {
+            std::snprintf(buf, sizeof(buf), "%-13s : -- absent --", art_names[i]);
+            col = sf::Color(120, 120, 140);
+        } else if (s.art_holder[i] == -1) {
+            std::snprintf(buf, sizeof(buf), "%-13s : free", art_names[i]);
+            col = sf::Color(120, 200, 120);
+        } else {
+            const char* fac = (s.art_holder[i] < cr::config::kMaxPlayers) ? "P" : "E";
+            std::snprintf(buf, sizeof(buf), "%-13s : %s%d  (q=%d)",
+                          art_names[i], fac, s.art_holder[i], s.art_waiters[i]);
+            col = sf::Color(255, 220, 100);
+        }
+        draw_text(w, f, buf, 900, 268 + i * 22, 14, col);
     }
+
+    char relbuf[64];
+    if (s.art_holder[cr::config::kArtEclipseRelic] == -2) {
+        std::snprintf(relbuf, sizeof(relbuf),
+                      "Eclipse Relic spawns @ turn %d", s.eclipse_spawn_turn);
+        draw_text(w, f, relbuf, 900, 268 + 3 * 22, 13, sf::Color(180, 120, 200));
+    }
+}
+
+void draw_endgame_overlay(sf::RenderTarget& w, sf::Font& f, const Snapshot& s) {
+    if (s.phase != cr::Phase::GameOver) return;
+    bool win = s.enemies_killed_total >= cr::config::kKillsToWin;
+    draw_rect(w, 0, 0, 1280, 720, sf::Color(0, 0, 0, 200));
+    const char* big = win ? "VICTORY" : "DEFEAT";
+    sf::Color col   = win ? sf::Color(120, 240, 140) : sf::Color(240, 100, 100);
+    draw_text(w, f, big, 470, 280, 90, col);
+    char sub[160];
+    if (win) {
+        std::snprintf(sub, sizeof(sub), "Players defeated %d enemies. (Roll 23i-0850)",
+                      s.enemies_killed_total);
+    } else {
+        std::snprintf(sub, sizeof(sub), "All players have fallen. Kills: %d / %d",
+                      s.enemies_killed_total, cr::config::kKillsToWin);
+    }
+    draw_text(w, f, sub, 380, 400, 18, sf::Color(220, 220, 220));
+    draw_text(w, f, "Close window to exit.", 510, 440, 14,
+              sf::Color(180, 180, 180));
+}
+
+void draw_ultimate_banner(sf::RenderTarget& w, sf::Font& f, const Snapshot& s) {
+    if (!s.ultimate_active) return;
+    std::int64_t now = now_monotonic_ns_ui();
+    std::int64_t rem_ns = s.ultimate_resume_ns - now;
+    if (rem_ns < 0) rem_ns = 0;
+    int rem_sec = (int)((rem_ns + 999999999LL) / 1000000000LL);
+
+    // Pulsing translucent overlay across header strip
+    float pulse = 0.5f + 0.5f * std::sin((float)now * 1e-9f * 4.f);
+    sf::Uint8 alpha = (sf::Uint8)(80 + 80 * pulse);
+    draw_rect(w, 0, 56, 1280, 60, sf::Color(150, 60, 220, alpha));
+    char buf[96];
+    std::snprintf(buf, sizeof(buf), "ULTIMATE ABILITY ACTIVE  —  ASP suspended  —  resume in %d s",
+                  rem_sec);
+    draw_text(w, f, buf, 16, 70, 26, sf::Color(255, 240, 200));
 }
 
 void draw_status_and_log(sf::RenderTarget& w, sf::Font& f, const Snapshot& s) {
@@ -420,8 +595,12 @@ void draw_status_and_log(sf::RenderTarget& w, sf::Font& f, const Snapshot& s) {
 void* render_thread(void* arg) {
     auto* gs = static_cast<cr::GameState*>(arg);
 
-    sf::RenderWindow window(sf::VideoMode(1280, 720), "Chrono Rift");
-    window.setFramerateLimit(30);
+    sf::ContextSettings ctx;
+    ctx.antialiasingLevel = 0;  // pixel art — keep crisp
+    sf::RenderWindow window(sf::VideoMode(1280, 720), "Chrono Rift",
+                            sf::Style::Default, ctx);
+    window.setVerticalSyncEnabled(true);
+    window.setFramerateLimit(60);
 
     Assets assets;
     bool any_assets = load_assets(assets);
@@ -439,6 +618,10 @@ void* render_thread(void* arg) {
     Snapshot snap;
     std::memset(&snap, 0, sizeof(snap));
 
+    // FPS smoothing — exponentially-weighted moving average
+    std::int64_t last_frame_ns = now_monotonic_ns_ui();
+    float fps_smooth = 60.f;
+
     while (window.isOpen() && !gs->shutdown_flag) {
         sf::Event ev;
         while (window.pollEvent(ev)) {
@@ -452,14 +635,26 @@ void* render_thread(void* arg) {
         take_snapshot(gs, &snap);
         window.clear(sf::Color(8, 8, 12));
         if (has_font) {
-            draw_header(window, font, snap);
+            draw_header(window, font, snap, fps_smooth);
+            draw_pending_drops_shelf(window, font, has_font, snap);
             draw_arena(window, font, has_font, assets, snap);
+            draw_inventory_strip(window, font, has_font, snap);
             draw_side(window, font, snap);
             draw_status_and_log(window, font, snap);
+            draw_ultimate_banner(window, font, snap);
+            draw_endgame_overlay(window, font, snap);
         } else {
             draw_arena(window, font, has_font, assets, snap);
         }
         window.display();
+
+        std::int64_t now = now_monotonic_ns_ui();
+        std::int64_t dt_ns = now - last_frame_ns;
+        last_frame_ns = now;
+        if (dt_ns > 0) {
+            float inst = 1.0e9f / (float)dt_ns;
+            fps_smooth = 0.9f * fps_smooth + 0.1f * inst;
+        }
     }
     if (window.isOpen()) window.close();
     return nullptr;
