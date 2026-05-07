@@ -268,8 +268,32 @@ struct EntityAnim {
 EntityAnim   g_anim_p[cr::config::kMaxPlayers];
 EntityAnim   g_anim_e[cr::config::kMaxEnemies];
 std::uint32_t g_last_seen_log_turn = 0;
-std::int64_t  g_drop_anim_started_ns = 0;
-int           g_last_drop_count = 0;
+
+// One in-flight arc per pending drop. Slots are reused; we match by
+// (turn_dropped, killed_id) which is unique enough.
+struct DropAnim {
+    std::int64_t start_ns      = 0;
+    int          turn_dropped  = -1;
+    int          killed_id     = -1;
+    float        from_x        = 0.f;
+    float        from_y        = 0.f;
+    bool         active        = false;
+};
+DropAnim g_drop_anims[cr::config::kMaxPendingDrops];
+
+// Death particles — when an entity dies we burst ~10 scattering dots.
+// Each entity gets one slot; particles are evaluated lazily on draw.
+struct DeathBurst {
+    std::int64_t start_ns = 0;
+    float        cx       = 0.f;
+    float        cy       = 0.f;
+    sf::Color    base     = sf::Color::White;
+    bool         active   = false;
+};
+DeathBurst        g_death_p[cr::config::kMaxPlayers];
+DeathBurst        g_death_e[cr::config::kMaxEnemies];
+cr::EntityState   g_prev_state_p[cr::config::kMaxPlayers] = {cr::EntityState::Idle};
+cr::EntityState   g_prev_state_e[cr::config::kMaxEnemies] = {cr::EntityState::Idle};
 
 inline EntityAnim* anim_for(int entity_id) {
     if (entity_id < 0) return nullptr;
@@ -278,6 +302,8 @@ inline EntityAnim* anim_for(int entity_id) {
     if (ei < cr::config::kMaxEnemies) return &g_anim_e[ei];
     return nullptr;
 }
+
+sf::Vector2f screen_center_for_id(int entity_id);  // forward decl
 
 void update_anim_from_snapshot(const Snapshot& s) {
     int total = (s.log_tail - s.log_head + cr::config::kLogRingCap)
@@ -304,10 +330,70 @@ void update_anim_from_snapshot(const Snapshot& s) {
     }
     g_last_seen_log_turn = newest;
 
-    if (s.pending_drops_count > g_last_drop_count) {
-        g_drop_anim_started_ns = now;
+    // ---------- Per-drop arc tracking ----------
+    bool seen[cr::config::kMaxPendingDrops] = {false};
+    for (int i = 0; i < s.pending_drops_count
+                  && i < cr::config::kMaxPendingDrops; ++i) {
+        const auto& pd = s.pending_drops[i];
+        bool matched = false;
+        for (int k = 0; k < cr::config::kMaxPendingDrops; ++k) {
+            if (g_drop_anims[k].active
+                && g_drop_anims[k].turn_dropped == pd.turn_dropped
+                && g_drop_anims[k].killed_id    == pd.killed_id) {
+                seen[k] = true;
+                matched = true;
+                break;
+            }
+        }
+        if (!matched) {
+            for (int k = 0; k < cr::config::kMaxPendingDrops; ++k) {
+                if (!g_drop_anims[k].active) {
+                    sf::Vector2f src = screen_center_for_id(pd.killed_id);
+                    g_drop_anims[k].start_ns     = now;
+                    g_drop_anims[k].turn_dropped = pd.turn_dropped;
+                    g_drop_anims[k].killed_id    = pd.killed_id;
+                    g_drop_anims[k].from_x       = src.x > 0.f ? src.x : 60.f;
+                    g_drop_anims[k].from_y       = src.y > 0.f ? src.y : 360.f;
+                    g_drop_anims[k].active       = true;
+                    seen[k] = true;
+                    break;
+                }
+            }
+        }
     }
-    g_last_drop_count = s.pending_drops_count;
+    for (int k = 0; k < cr::config::kMaxPendingDrops; ++k) {
+        if (g_drop_anims[k].active && !seen[k]) {
+            g_drop_anims[k].active = false;
+        }
+    }
+
+    // ---------- Death-burst detection (state Idle/Stunned -> Dead) ----------
+    for (int i = 0; i < s.num_players && i < cr::config::kMaxPlayers; ++i) {
+        cr::EntityState prev = g_prev_state_p[i];
+        cr::EntityState cur  = s.players[i].state;
+        if (cur == cr::EntityState::Dead && prev != cr::EntityState::Dead) {
+            sf::Vector2f c = screen_center_for_id(s.players[i].id);
+            g_death_p[i].start_ns = now;
+            g_death_p[i].cx       = c.x;
+            g_death_p[i].cy       = c.y;
+            g_death_p[i].base     = sf::Color(140, 200, 255);
+            g_death_p[i].active   = true;
+        }
+        g_prev_state_p[i] = cur;
+    }
+    for (int i = 0; i < s.num_enemies && i < cr::config::kMaxEnemies; ++i) {
+        cr::EntityState prev = g_prev_state_e[i];
+        cr::EntityState cur  = s.enemies[i].state;
+        if (cur == cr::EntityState::Dead && prev != cr::EntityState::Dead) {
+            sf::Vector2f c = screen_center_for_id(s.enemies[i].id);
+            g_death_e[i].start_ns = now;
+            g_death_e[i].cx       = c.x;
+            g_death_e[i].cy       = c.y;
+            g_death_e[i].base     = sf::Color(255, 160, 140);
+            g_death_e[i].active   = true;
+        }
+        g_prev_state_e[i] = cur;
+    }
 }
 
 // ---------- Drawing primitives ----------
@@ -605,30 +691,63 @@ void draw_pending_drops_shelf(sf::RenderTarget& w, sf::Font& f, bool has_font,
     if (has_font) draw_text(w, f, "DROPS:", x0, y0 + 6, 13, sf::Color(255, 230, 100));
 
     std::int64_t now = now_monotonic_ns_ui();
-    float pop_t = -1.f;
-    if (g_drop_anim_started_ns > 0) {
-        float elapsed_ms = (float)(now - g_drop_anim_started_ns) / 1.0e6f;
-        if (elapsed_ms < 600.f) pop_t = elapsed_ms / 600.f;
-    }
+    const float arc_ms = 700.f;
 
     for (int i = 0; i < s.pending_drops_count
                   && i < cr::config::kMaxPendingDrops; ++i) {
         int wid = s.pending_drops[i].weapon_id;
         sf::Color fill = weapon_color(wid);
-        bool is_newest = (i == s.pending_drops_count - 1);
-        float scale = 1.f;
-        if (is_newest && pop_t >= 0.f) {
-            scale = 1.f + 0.4f * std::sin(pop_t * 3.14159265f);
+
+        // Resting position in the shelf for this slot.
+        float target_x = x0 + 60 + i * sw + (sw - 2) * 0.5f;
+        float target_y = y0 + 4 + sh * 0.5f;
+        float draw_cx = target_x;
+        float draw_cy = target_y;
+        float scale   = 1.f;
+
+        // Find the arc anim for this drop (matched by turn_dropped + killed_id).
+        const DropAnim* anim = nullptr;
+        for (int k = 0; k < cr::config::kMaxPendingDrops; ++k) {
+            if (g_drop_anims[k].active
+                && g_drop_anims[k].turn_dropped == s.pending_drops[i].turn_dropped
+                && g_drop_anims[k].killed_id    == s.pending_drops[i].killed_id) {
+                anim = &g_drop_anims[k];
+                break;
+            }
         }
+
+        if (anim) {
+            float elapsed_ms = (float)(now - anim->start_ns) / 1.0e6f;
+            if (elapsed_ms < arc_ms) {
+                // In flight: parabolic arc from (from_x, from_y) -> target.
+                float t      = elapsed_ms / arc_ms;
+                float eased  = 1.f - (1.f - t) * (1.f - t);  // ease-out quadratic
+                float lin_x  = anim->from_x * (1.f - eased) + target_x * eased;
+                float lin_y  = anim->from_y * (1.f - eased) + target_y * eased;
+                float arc_h  = 90.f;  // peak above the lerp midpoint
+                float bump   = -std::sin(t * 3.14159265f) * arc_h;
+                draw_cx = lin_x;
+                draw_cy = lin_y + bump;
+                // Spin the chip while it falls — multiplicative wobble looks
+                // more like physical motion than rigid translation.
+                scale = 0.7f + 0.3f * std::abs(std::sin(t * 6.28318f));
+            } else {
+                // Just landed — small settle-pop within the next 200 ms.
+                float over_ms = elapsed_ms - arc_ms;
+                if (over_ms < 200.f) {
+                    float p = over_ms / 200.f;
+                    scale = 1.f + 0.3f * std::sin(p * 3.14159265f);
+                }
+            }
+        }
+
         float w2 = (sw - 2) * scale;
         float h2 = sh * scale;
-        float cx = x0 + 60 + i * sw + (sw - 2) * 0.5f;
-        float cy = y0 + 4 + sh * 0.5f;
-        draw_rect(w, cx - w2 * 0.5f, cy - h2 * 0.5f, w2, h2, fill,
-                  sf::Color(255, 230, 100), 2.f);
+        draw_rect(w, draw_cx - w2 * 0.5f, draw_cy - h2 * 0.5f, w2, h2,
+                  fill, sf::Color(255, 230, 100), 2.f);
         if (has_font) {
-            draw_text(w, f, weapon_abbrev(wid), cx - 4, cy - 8, 14,
-                      sf::Color(20, 20, 30));
+            draw_text(w, f, weapon_abbrev(wid),
+                      draw_cx - 4, draw_cy - 8, 14, sf::Color(20, 20, 30));
         }
     }
 }
@@ -649,6 +768,40 @@ void draw_inventory_strip(sf::RenderTarget& w, sf::Font& f, bool has_font,
             draw_text(w, f, weapon_abbrev(wid), x0 + i * sw + 5, y0 + 2,
                       12, sf::Color(20, 20, 30));
         }
+    }
+}
+
+// Burst pseudo-randomness — derive 10 particle vectors from a seed so
+// each death burst has a consistent but distinct scatter pattern.
+void draw_death_burst(sf::RenderTarget& w, const DeathBurst& db, int seed) {
+    if (!db.active) return;
+    std::int64_t now = now_monotonic_ns_ui();
+    float elapsed_ms = (float)(now - db.start_ns) / 1.0e6f;
+    const float total_ms = 700.f;
+    if (elapsed_ms >= total_ms) return;
+
+    float t     = elapsed_ms / total_ms;        // 0..1
+    float fade  = 1.f - t;                       // alpha multiplier
+    sf::Uint8 a = (sf::Uint8)(255.f * fade);
+
+    const int N = 12;
+    for (int i = 0; i < N; ++i) {
+        // Cheap deterministic hash for angle + speed per particle.
+        unsigned h = (unsigned)(seed * 73856093u) ^ (unsigned)(i * 19349663u);
+        float ang  = (float)(h % 360u) * (3.14159265f / 180.f);
+        float spd  = 60.f + (float)((h >> 8) % 60u);   // 60..120 px/s
+        float dx   = std::cos(ang) * spd * t;
+        float dy   = std::sin(ang) * spd * t;
+        // Gravity drag — pull particles down over time.
+        dy += 0.5f * 220.f * t * t;
+
+        sf::CircleShape p(2.5f);
+        p.setOrigin(2.5f, 2.5f);
+        p.setPosition(db.cx + dx, db.cy + dy);
+        sf::Color c = db.base;
+        c.a = a;
+        p.setFillColor(c);
+        w.draw(p);
     }
 }
 
@@ -676,6 +829,13 @@ void draw_arena(sf::RenderTarget& w, sf::Font& f, bool has_font,
         float x = 60 + i * 90;
         float y = 320;
         draw_entity_box(w, f, has_font, assets, s.enemies[i], x, y, false, i);
+    }
+    // Death bursts on top of everyone.
+    for (int i = 0; i < cr::config::kMaxPlayers; ++i) {
+        draw_death_burst(w, g_death_p[i], 100 + i);
+    }
+    for (int i = 0; i < cr::config::kMaxEnemies; ++i) {
+        draw_death_burst(w, g_death_e[i], 200 + i);
     }
 }
 
