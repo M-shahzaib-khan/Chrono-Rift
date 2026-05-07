@@ -125,14 +125,16 @@ const char* state_str(cr::EntityState s) {
 
 const char* action_str(cr::ActionType t) {
     switch (t) {
-        case cr::ActionType::None:      return "None";
-        case cr::ActionType::Strike:    return "Strike";
-        case cr::ActionType::Exhaust:   return "Exhaust";
-        case cr::ActionType::UseWeapon: return "UseWeapon";
-        case cr::ActionType::SwapIn:    return "SwapIn";
-        case cr::ActionType::Heal:      return "Heal";
-        case cr::ActionType::Skip:      return "Skip";
-        case cr::ActionType::Pickup:    return "Pickup";
+        case cr::ActionType::None:            return "None";
+        case cr::ActionType::Strike:          return "Strike";
+        case cr::ActionType::Exhaust:         return "Exhaust";
+        case cr::ActionType::UseWeapon:       return "UseWeapon";
+        case cr::ActionType::SwapIn:          return "SwapIn";
+        case cr::ActionType::Heal:            return "Heal";
+        case cr::ActionType::Skip:            return "Skip";
+        case cr::ActionType::Pickup:          return "Pickup";
+        case cr::ActionType::LockArtifact:    return "Lock";
+        case cr::ActionType::ReleaseArtifact: return "Release";
     }
     return "?";
 }

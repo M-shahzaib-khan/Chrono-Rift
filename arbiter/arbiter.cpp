@@ -104,14 +104,94 @@ const char* faction_str(cr::Faction f) {
 
 const char* action_name(cr::ActionType t) {
     switch (t) {
-        case cr::ActionType::Strike:    return "Strike";
-        case cr::ActionType::Exhaust:   return "Exhaust";
-        case cr::ActionType::UseWeapon: return "UseWeapon";
-        case cr::ActionType::SwapIn:    return "SwapIn";
-        case cr::ActionType::Heal:      return "Heal";
-        case cr::ActionType::Skip:      return "Skip";
-        case cr::ActionType::Pickup:    return "Pickup";
-        default:                        return "?";
+        case cr::ActionType::Strike:          return "Strike";
+        case cr::ActionType::Exhaust:         return "Exhaust";
+        case cr::ActionType::UseWeapon:       return "UseWeapon";
+        case cr::ActionType::SwapIn:          return "SwapIn";
+        case cr::ActionType::Heal:            return "Heal";
+        case cr::ActionType::Skip:            return "Skip";
+        case cr::ActionType::Pickup:          return "Pickup";
+        case cr::ActionType::LockArtifact:    return "LockArtifact";
+        case cr::ActionType::ReleaseArtifact: return "ReleaseArtifact";
+        default:                              return "?";
+    }
+}
+
+const char* artifact_name(int art_id) {
+    switch (art_id) {
+        case cr::config::kArtSolarCore:    return "Solar Core";
+        case cr::config::kArtLunarBlade:   return "Lunar Blade";
+        case cr::config::kArtEclipseRelic: return "Eclipse Relic";
+        default:                           return "?";
+    }
+}
+
+// Resource Table helpers. All callers must hold gs->resources.mtx.
+// Lock ordering protocol: gs->mtx is OUTER; gs->resources.mtx is INNER.
+// Either may be taken alone, but never resources.mtx then gs->mtx.
+
+bool try_lock_artifact_locked(cr::GameState* gs, int actor_id, int art_id) {
+    if (art_id < 0 || art_id >= cr::config::kArtifactCount) return false;
+    cr::ArtifactRow& row = gs->resources.rows[art_id];
+    if (!row.present) return false;
+    if (row.held_by == actor_id) return true;
+    if (row.held_by == -1) {
+        row.held_by = actor_id;
+        return true;
+    }
+    // Already held by someone else — queue and update wait_for[actor][holder].
+    for (int i = 0; i < row.wait_count; ++i) {
+        if (row.waiters[i] == actor_id) {
+            gs->resources.wait_for[actor_id][row.held_by] = true;
+            return false;
+        }
+    }
+    if (row.wait_count < cr::config::kMaxEntities) {
+        row.waiters[row.wait_count++] = actor_id;
+        gs->resources.wait_for[actor_id][row.held_by] = true;
+    }
+    return false;
+}
+
+// Hand off the lock from holder_id to the head waiter (FIFO). Caller holds
+// gs->resources.mtx. Returns the new holder id, or -1 if nobody waiting.
+int release_artifact_locked(cr::GameState* gs, int holder_id, int art_id) {
+    if (art_id < 0 || art_id >= cr::config::kArtifactCount) return -1;
+    cr::ArtifactRow& row = gs->resources.rows[art_id];
+    if (row.held_by != holder_id) return -1;
+    if (row.wait_count > 0) {
+        int next = row.waiters[0];
+        for (int i = 0; i < row.wait_count - 1; ++i) {
+            row.waiters[i] = row.waiters[i + 1];
+        }
+        row.wait_count--;
+        row.held_by = next;
+        gs->resources.wait_for[next][holder_id] = false;
+        return next;
+    }
+    row.held_by = -1;
+    return -1;
+}
+
+// Auto-release every artifact held by entity (death / forced release).
+// Also strips entity from any waiters[] queues and clears its wait_for row.
+void release_all_held_by_locked(cr::GameState* gs, int holder_id) {
+    for (int i = 0; i < cr::config::kArtifactCount; ++i) {
+        if (gs->resources.rows[i].held_by == holder_id) {
+            release_artifact_locked(gs, holder_id, i);
+        }
+    }
+    for (int i = 0; i < cr::config::kArtifactCount; ++i) {
+        cr::ArtifactRow& row = gs->resources.rows[i];
+        int w = 0;
+        for (int k = 0; k < row.wait_count; ++k) {
+            if (row.waiters[k] != holder_id) row.waiters[w++] = row.waiters[k];
+        }
+        row.wait_count = w;
+    }
+    for (int j = 0; j < cr::config::kMaxEntities; ++j) {
+        gs->resources.wait_for[holder_id][j] = false;
+        gs->resources.wait_for[j][holder_id] = false;
     }
 }
 
@@ -177,6 +257,26 @@ void roll_world(cr::GameState* gs) {
     pthread_mutex_lock(&gs->mtx);
     gs->num_enemies = ne;
     gs->rng_state   = static_cast<std::uint32_t>(cr::config::kRollNo);
+
+    {
+        int span = cr::config::kEclipseSpawnTurnHi - cr::config::kEclipseSpawnTurnLo + 1;
+        gs->eclipse_spawn_turn = cr::config::kEclipseSpawnTurnLo
+            + static_cast<int>(rand_r(&gs->rng_state) % static_cast<unsigned>(span));
+    }
+
+    for (int i = 0; i < cr::config::kArtifactCount; ++i) {
+        cr::ArtifactRow& row = gs->resources.rows[i];
+        std::memset(&row, 0, sizeof(row));
+        row.artifact_id = i;
+        row.held_by     = -1;
+        row.wait_count  = 0;
+        row.present     = (i == cr::config::kArtSolarCore
+                        || i == cr::config::kArtLunarBlade);
+    }
+    gs->resources.rows[cr::config::kArtSolarCore   ].weapon_id = cr::config::kSolarCore;
+    gs->resources.rows[cr::config::kArtLunarBlade  ].weapon_id = cr::config::kLunarBlade;
+    gs->resources.rows[cr::config::kArtEclipseRelic].weapon_id = -1;
+    std::memset(gs->resources.wait_for, 0, sizeof(gs->resources.wait_for));
 
     for (int i = 0; i < gs->num_players; ++i) {
         cr::Entity& e = gs->players[i];
@@ -337,6 +437,7 @@ void apply_action(cr::GameState* gs, cr::Entity* e, const cr::Action& a) {
     pthread_mutex_lock(&gs->mtx);
 
     cr::Entity* target = (a.target_id >= 0) ? entity_by_id(gs, a.target_id) : nullptr;
+
     int dealt = 0;
     int target_hp_after = -1;
     pid_t stun_target_pid = 0;  // 0 = no stun fired this turn
@@ -351,6 +452,9 @@ void apply_action(cr::GameState* gs, cr::Entity* e, const cr::Action& a) {
                 target_hp_after = target->hp;
                 if (target->hp == 0) {
                     target->state = cr::EntityState::Dead;
+                    pthread_mutex_lock(&gs->resources.mtx);
+                    release_all_held_by_locked(gs, target->id);
+                    pthread_mutex_unlock(&gs->resources.mtx);
                     if (target->faction == cr::Faction::Enemy) {
                         gs->alive_enemies--;
                         gs->enemies_killed_total++;
@@ -388,7 +492,21 @@ void apply_action(cr::GameState* gs, cr::Entity* e, const cr::Action& a) {
             int slot = a.weapon_slot;
             int wid  = (slot >= 0 && slot < cr::config::kInventorySlots)
                        ? e->inventory.slots[slot] : -1;
-            if (wid >= 0 && target && target->state != cr::EntityState::Dead) {
+            bool refused = false;
+            if (wid >= 0 && cr::config::kWeapons[wid].is_artifact) {
+                int art_id = wid;  // weapon id == artifact id for Solar Core / Lunar Blade
+                pthread_mutex_lock(&gs->resources.mtx);
+                bool held = (gs->resources.rows[art_id].held_by == e->id);
+                pthread_mutex_unlock(&gs->resources.mtx);
+                if (!held) {
+                    refused = true;
+                    std::fprintf(stderr,
+                        "    >>> UseWeapon refused: %s not locked by %s%d\n",
+                        cr::config::kWeapons[wid].name, faction_str(e->faction), e->id);
+                    std::fflush(stderr);
+                }
+            }
+            if (!refused && wid >= 0 && target && target->state != cr::EntityState::Dead) {
                 int dmg = cr::config::kWeapons[wid].damage;
                 target->hp -= dmg;
                 if (target->hp < 0) target->hp = 0;
@@ -396,6 +514,9 @@ void apply_action(cr::GameState* gs, cr::Entity* e, const cr::Action& a) {
                 target_hp_after = target->hp;
                 if (target->hp == 0) {
                     target->state = cr::EntityState::Dead;
+                    pthread_mutex_lock(&gs->resources.mtx);
+                    release_all_held_by_locked(gs, target->id);
+                    pthread_mutex_unlock(&gs->resources.mtx);
                     if (target->faction == cr::Faction::Enemy) {
                         gs->alive_enemies--;
                         gs->enemies_killed_total++;
@@ -438,6 +559,36 @@ void apply_action(cr::GameState* gs, cr::Entity* e, const cr::Action& a) {
             e->stamina = 0;
             break;
         }
+        case cr::ActionType::LockArtifact: {
+            int art_id = a.target_id;
+            pthread_mutex_lock(&gs->resources.mtx);
+            bool acquired = try_lock_artifact_locked(gs, e->id, art_id);
+            pthread_mutex_unlock(&gs->resources.mtx);
+            dealt = acquired ? art_id : (-art_id - 100);  // negative = queued
+            std::fprintf(stderr, "    >>> LockArtifact %s%d -> %s : %s\n",
+                         faction_str(e->faction), e->id,
+                         (art_id >= 0 && art_id < cr::config::kArtifactCount)
+                            ? artifact_name(art_id) : "?",
+                         acquired ? "acquired" : "queued");
+            std::fflush(stderr);
+            e->stamina = 0;
+            break;
+        }
+        case cr::ActionType::ReleaseArtifact: {
+            int art_id = a.target_id;
+            pthread_mutex_lock(&gs->resources.mtx);
+            int new_holder = release_artifact_locked(gs, e->id, art_id);
+            pthread_mutex_unlock(&gs->resources.mtx);
+            dealt = (new_holder >= 0) ? new_holder : -1;
+            std::fprintf(stderr, "    >>> ReleaseArtifact %s%d -> %s : new_holder=%d\n",
+                         faction_str(e->faction), e->id,
+                         (art_id >= 0 && art_id < cr::config::kArtifactCount)
+                            ? artifact_name(art_id) : "?",
+                         new_holder);
+            std::fflush(stderr);
+            e->stamina = 0;
+            break;
+        }
         default:
             e->stamina = 0;
             break;
@@ -446,6 +597,17 @@ void apply_action(cr::GameState* gs, cr::Entity* e, const cr::Action& a) {
     gs->turn++;
     int t = gs->turn;
     int s = e->stamina;
+
+    bool eclipse_just_spawned = false;
+    if (gs->turn >= gs->eclipse_spawn_turn) {
+        pthread_mutex_lock(&gs->resources.mtx);
+        cr::ArtifactRow& er = gs->resources.rows[cr::config::kArtEclipseRelic];
+        if (!er.present) {
+            er.present = true;
+            eclipse_just_spawned = true;
+        }
+        pthread_mutex_unlock(&gs->resources.mtx);
+    }
 
     cr::LogEntry& le = gs->log[gs->log_tail];
     le.turn      = static_cast<std::uint32_t>(t);
@@ -479,6 +641,9 @@ void apply_action(cr::GameState* gs, cr::Entity* e, const cr::Action& a) {
         std::printf("turn %d: %s%d %s  actor_sta=%d\n",
                     t, faction_str(e->faction), e->id, action_name(a.type), s);
     }
+    if (eclipse_just_spawned) {
+        std::printf("arbiter: *** Eclipse Relic appeared at turn %d ***\n", t);
+    }
     if (win)  std::printf("arbiter: *** GAME OVER — players WIN (%d kills) ***\n",
                           gs->enemies_killed_total);
     if (lose) std::printf("arbiter: *** GAME OVER — all players dead ***\n");
@@ -488,6 +653,115 @@ void apply_action(cr::GameState* gs, cr::Entity* e, const cr::Action& a) {
     if (stun_target_pid > 0) {
         kill(stun_target_pid, SIGUSR1);
     }
+}
+
+// Iterative DFS on a snapshot of the wait_for matrix. Returns true and
+// populates `cycle_nodes[0..*cycle_len-1]` with the entity ids forming a
+// cycle, in DFS order. Returns false if no cycle is found.
+//
+// We limit the scan to N = kMaxEntities = 13 so this is bounded at ~170
+// iterations per pass — trivial.
+bool detect_cycle(const bool snap[cr::config::kMaxEntities][cr::config::kMaxEntities],
+                  int cycle_nodes[cr::config::kMaxEntities],
+                  int* cycle_len) {
+    constexpr int N = cr::config::kMaxEntities;
+    int color[N] = {0};   // 0 = white, 1 = gray (on stack), 2 = black
+    int parent[N];
+    for (int i = 0; i < N; ++i) parent[i] = -1;
+
+    // Recursive DFS via an explicit stack to keep the call frame small.
+    int stack[N];
+    int next_edge[N];
+    for (int start = 0; start < N; ++start) {
+        if (color[start] != 0) continue;
+        int sp = 0;
+        stack[sp]     = start;
+        next_edge[sp] = 0;
+        color[start]  = 1;
+        while (sp >= 0) {
+            int u = stack[sp];
+            int v = next_edge[sp];
+            // advance to next outgoing edge
+            while (v < N && !snap[u][v]) v++;
+            if (v == N) {
+                color[u] = 2;
+                sp--;
+                continue;
+            }
+            next_edge[sp] = v + 1;
+            if (color[v] == 1) {
+                // cycle: walk back from u to v via parent[]
+                int len = 0;
+                int cur = u;
+                cycle_nodes[len++] = cur;
+                while (cur != v && len < N) {
+                    cur = parent[cur];
+                    if (cur < 0) break;
+                    cycle_nodes[len++] = cur;
+                }
+                *cycle_len = len;
+                return true;
+            }
+            if (color[v] == 0) {
+                color[v]  = 1;
+                parent[v] = u;
+                sp++;
+                stack[sp]     = v;
+                next_edge[sp] = 0;
+            }
+        }
+    }
+    *cycle_len = 0;
+    return false;
+}
+
+void* deadlock_detector_thread(void* arg) {
+    cr::GameState* gs = static_cast<cr::GameState*>(arg);
+    constexpr int N = cr::config::kMaxEntities;
+    const timespec poll = {0, 500000000L};  // 500 ms
+    while (!gs->shutdown_flag) {
+        nanosleep(&poll, nullptr);
+        if (gs->shutdown_flag) break;
+
+        bool snap[N][N];
+        pthread_mutex_lock(&gs->resources.mtx);
+        std::memcpy(snap, gs->resources.wait_for, sizeof(snap));
+        pthread_mutex_unlock(&gs->resources.mtx);
+
+        int cycle_nodes[N];
+        int cycle_len = 0;
+        if (!detect_cycle(snap, cycle_nodes, &cycle_len)) continue;
+        if (cycle_len <= 0) continue;
+
+        // Pick victim: lowest entity id in the cycle (deterministic).
+        int victim = cycle_nodes[0];
+        for (int i = 1; i < cycle_len; ++i) {
+            if (cycle_nodes[i] < victim) victim = cycle_nodes[i];
+        }
+
+        // Forced release: lock outer (gs->mtx) then inner (resources.mtx).
+        pthread_mutex_lock(&gs->mtx);
+        pthread_mutex_lock(&gs->resources.mtx);
+        release_all_held_by_locked(gs, victim);
+        // Log the forced release (re-use ReleaseArtifact with sentinel value -1).
+        cr::LogEntry& le = gs->log[gs->log_tail];
+        le.turn      = static_cast<std::uint32_t>(gs->turn);
+        le.actor_id  = victim;
+        le.target_id = -1;
+        le.type      = cr::ActionType::ReleaseArtifact;
+        le.value     = -1;  // sentinel: deadlock-driven forced release
+        gs->log_tail = (gs->log_tail + 1) % cr::config::kLogRingCap;
+        if (gs->log_tail == gs->log_head) {
+            gs->log_head = (gs->log_head + 1) % cr::config::kLogRingCap;
+        }
+        pthread_mutex_unlock(&gs->resources.mtx);
+        pthread_mutex_unlock(&gs->mtx);
+
+        std::fprintf(stderr, "arbiter: *** deadlock cycle of length %d -- forced release of E%d ***\n",
+                     cycle_len, victim);
+        std::fflush(stderr);
+    }
+    return nullptr;
 }
 
 void wake_all_for_shutdown(cr::GameState* gs) {
@@ -541,6 +815,16 @@ int main() {
         std::fprintf(stderr, "arbiter: render thread failed to start (continuing headless)\n");
     }
 
+    pthread_t detector_tid;
+    bool detector_started = false;
+    if (pthread_create(&detector_tid, nullptr, cr_arb::deadlock_detector_thread, gs) == 0) {
+        detector_started = true;
+        std::printf("arbiter: deadlock detector thread started\n");
+        std::fflush(stdout);
+    } else {
+        std::fprintf(stderr, "arbiter: deadlock detector thread failed to start\n");
+    }
+
     if (!cr_arb::wait_for(gs, cr_arb::both_attached)) goto teardown;
     std::printf("arbiter: hip=%d asp=%d attached\n",
                 (int)gs->hip_pid, (int)gs->asp_pid);
@@ -586,7 +870,8 @@ teardown:
     timespec drain = {0, 300000000L};
     nanosleep(&drain, nullptr);
 
-    if (render_started) pthread_join(render_tid, nullptr);
+    if (render_started)   pthread_join(render_tid,   nullptr);
+    if (detector_started) pthread_join(detector_tid, nullptr);
 
     cr_arb::destroy_state(gs);
     munmap(gs, cr::config::kShmSize);

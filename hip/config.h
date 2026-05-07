@@ -20,7 +20,7 @@ namespace config {
 inline constexpr int          kRollNo     = 850;
 inline constexpr const char*  kShmName    = "/chrono_rift_850";
 inline constexpr std::uint32_t kShmMagic   = 0x43524654u;
-inline constexpr std::uint32_t kShmVersion = 3u;
+inline constexpr std::uint32_t kShmVersion = 4u;
 inline constexpr std::size_t   kShmSize    = 64u * 1024u;
 
 inline constexpr int kMinPlayers  = 1;

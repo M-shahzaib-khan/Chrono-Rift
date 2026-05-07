@@ -30,7 +30,9 @@ enum class ActionType : std::uint8_t {
     SwapIn,
     Heal,
     Skip,
-    Pickup
+    Pickup,
+    LockArtifact,
+    ReleaseArtifact
 };
 
 struct Action {
@@ -150,6 +152,8 @@ struct GameState {
     int          pending_drops_count;
 
     std::int64_t npc_turn_deadline_ns;
+
+    int eclipse_spawn_turn;
 
     sem_t                 render_ready;
     volatile sig_atomic_t shutdown_flag;

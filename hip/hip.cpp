@@ -52,7 +52,8 @@ InputToken parse_line(const std::string& line) {
     iss >> cmd;
     if (!iss) return t;
     t.cmd = static_cast<char>(std::tolower(static_cast<unsigned char>(cmd)));
-    if (t.cmd == 's' || t.cmd == 'e' || t.cmd == 'w' || t.cmd == 'p') {
+    if (t.cmd == 's' || t.cmd == 'e' || t.cmd == 'w' || t.cmd == 'p'
+        || t.cmd == 'l' || t.cmd == 'r') {
         iss >> t.arg1;
     } else if (t.cmd == 'u') {
         iss >> t.arg1 >> t.arg2;
@@ -153,7 +154,7 @@ void* player_thread(void* arg) {
         while (sem_wait(&e->turn_sem) != 0 && errno == EINTR) {}
         if (gs->shutdown_flag) break;
 
-        std::printf("\n[ P%d turn — hp=%d/%d sta=%d  drops=%d ] [s N | h | k | e N | u W T | w I | p [N]] (auto-Skip 2s) > ",
+        std::printf("\n[ P%d turn — hp=%d/%d sta=%d  drops=%d ] [s N | h | k | e N | u W T | w I | p [N] | l A | r A] (auto-Skip 2s) > ",
                     e->id, e->hp, e->max_hp, e->stamina, gs->pending_drops_count);
         std::fflush(stdout);
 
@@ -179,6 +180,10 @@ void* player_thread(void* arg) {
             case 'w': act.type = cr::ActionType::SwapIn;
                       act.swap_in_id  = tok.arg1; break;
             case 'p': act.type = cr::ActionType::Pickup;
+                      act.target_id   = tok.arg1; break;
+            case 'l': act.type = cr::ActionType::LockArtifact;
+                      act.target_id   = tok.arg1; break;
+            case 'r': act.type = cr::ActionType::ReleaseArtifact;
                       act.target_id   = tok.arg1; break;
             case 'k':
             default:  act.type = cr::ActionType::Skip;       break;
