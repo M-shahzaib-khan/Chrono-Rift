@@ -422,7 +422,7 @@ defaults.
 | Slice 5 — stun mechanic       | ✅     | SIGUSR1 handler in HIP/ASP entity threads with redirect-or-`nanosleep(3s)`; signal blocked in main/reader, unblocked in entity threads; arbiter freezes stunned entities (stamina + scheduler); `lift_expired_stuns()` restores Idle after 3 sec |
 | Slice 6 — artifacts + deadlock | ✅    | ResourceTable rows initialised in `roll_world` (Solar Core + Lunar Blade present, Eclipse Relic gated); Eclipse Relic dynamic spawn via `gs->eclipse_spawn_turn` rolled in `[5,20]` from `gs->rng_state`; `LockArtifact`/`ReleaseArtifact` actions with FIFO waiter queue + `wait_for[][]` bookkeeping; `UseWeapon` for Solar Core / Lunar Blade gated on lock ownership; auto-release on death via `release_all_held_by_locked`; iterative-DFS background detector thread (`deadlock_detector_thread`, 500 ms cadence) forces lowest-id victim to release on cycle. Lock ordering: `gs->mtx` outer, `gs->resources.mtx` inner. shm version bumped 3→4. HIP commands `l <art_id>` / `r <art_id>`. |
 | Slice 7 — Ultimate Ability    | ⏳     | SIGSTOP/SIGCONT to ASP + SIGALRM dispatcher    |
-| NPC respawn                   | ⏳     | Required because max enemies=9 < kKillsToWin=10 |
+| NPC respawn                   | ✅     | `respawn_dead_enemies()` called every tick under `gs->mtx`; refreshes Dead enemy slots with re-rolled HP, state→Idle, stamina=0; gated on `phase==Running` and `enemies_killed_total < kKillsToWin`. NPC threads stay alive on `turn_sem`, scheduler resumes dispatching once state flips. Makes 10-kill cumulative win reachable from max 9 starting enemies. |
 | `report.pdf`                  | ⏳     | Turnaround analysis + screenshots              |
 
 ---
@@ -442,7 +442,7 @@ defaults.
 | §9      | ✅     | Render thread, SFML window, HP/stamina bars, action log                            | Sprites/background swap when assets arrive (cosmetic) |
 | §10 stats | ✅   | All formulas in `config.h` with `static_assert`s; world rolls correctly             | —                                                    |
 | §10 actions | ✅ | Strike/Heal/Skip/Exhaust + UseWeapon (weapon-damage Strike) + SwapIn + new Pickup action; NPC actions Strike/Skip/Pickup | — |
-| §10 win/lose | ✅ | `enemies_killed_total >= 10` win; `alive_players == 0` lose; SIGTERM quit        | NPC respawn so 10 kills is reachable                 |
+| §10 win/lose | ✅ | `enemies_killed_total >= 10` win; `alive_players == 0` lose; SIGTERM quit; `respawn_dead_enemies()` keeps targets coming so cumulative 10-kill win reaches with max 9 starting enemies | — |
 | §11     | ⏸     | Architecture supports it; not yet pursued                                          | Optional bonus                                        |
 | Docker  | ✅     | Dockerfile + requirements.txt + Makefile + correct folder layout                    | One justified Makefile deviation (binary location)    |
 | General | ⚠️    | kRollNo=850 seed, identity in claude.md                                            | Submission folder name needs section letter; report.pdf TBD |

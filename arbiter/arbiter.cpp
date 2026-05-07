@@ -360,6 +360,34 @@ inline std::int64_t now_monotonic_ns() {
     return (std::int64_t)ts.tv_sec * 1000000000LL + ts.tv_nsec;
 }
 
+// Refresh all Dead enemy slots so cumulative-kill win (kKillsToWin = 10)
+// stays reachable from a starting pool of at most kMaxEnemies = 9.
+// Caller holds gs->mtx. NPC threads are still alive and waiting on
+// turn_sem; flipping state back to Idle lets the scheduler dispatch
+// them again on the next pick.
+void respawn_dead_enemies(cr::GameState* gs) {
+    if (gs->phase != cr::Phase::Running) return;
+    if (gs->enemies_killed_total >= cr::config::kKillsToWin) return;
+    for (int i = 0; i < gs->num_enemies; ++i) {
+        cr::Entity& e = gs->enemies[i];
+        if (e.state != cr::EntityState::Dead) continue;
+        int hp_span = cr::config::kEnemyHpRollHi - cr::config::kEnemyHpRollLo + 1;
+        e.max_hp         = (cr::config::kRollNo % 100)
+                         + cr::config::kEnemyHpRollLo
+                         + static_cast<int>(rand_r(&gs->rng_state)
+                             % static_cast<unsigned>(hp_span));
+        e.hp             = e.max_hp;
+        e.stamina        = 0;
+        e.state          = cr::EntityState::Idle;
+        e.stunned        = false;
+        e.stun_unlock_ns = 0;
+        gs->alive_enemies++;
+        std::fprintf(stderr, "    >>> respawn E%d (id=%d) hp=%d\n",
+                     i, e.id, e.max_hp);
+        std::fflush(stderr);
+    }
+}
+
 // Lift any stuns whose 3-sec window has expired. Caller holds gs->mtx.
 void lift_expired_stuns(cr::GameState* gs) {
     std::int64_t now = now_monotonic_ns();
@@ -382,6 +410,7 @@ void lift_expired_stuns(cr::GameState* gs) {
 int tick_and_pick(cr::GameState* gs) {
     pthread_mutex_lock(&gs->mtx);
     lift_expired_stuns(gs);
+    respawn_dead_enemies(gs);
     for (int i = 0; i < gs->num_players; ++i) {
         cr::Entity& e = gs->players[i];
         if (e.state == cr::EntityState::Dead) continue;
