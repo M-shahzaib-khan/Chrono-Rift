@@ -172,6 +172,62 @@ inline std::int64_t now_monotonic_ns_ui() {
     return (std::int64_t)ts.tv_sec * 1000000000LL + ts.tv_nsec;
 }
 
+// File-scope animation state. Only the render thread touches these,
+// so no sync is needed. We seed them from log entries each frame.
+struct EntityAnim {
+    std::int64_t   act_started_ns = 0;
+    std::int64_t   hit_started_ns = 0;
+    cr::ActionType last_action    = cr::ActionType::None;
+    int            target_id      = -1;
+};
+
+EntityAnim g_anim_p[cr::config::kMaxPlayers];
+EntityAnim g_anim_e[cr::config::kMaxEnemies];
+std::uint32_t g_last_seen_log_turn = 0;
+std::int64_t  g_drop_anim_started_ns = 0;
+int           g_last_drop_count = 0;
+
+inline EntityAnim* anim_for(int entity_id) {
+    if (entity_id < 0) return nullptr;
+    if (entity_id < cr::config::kMaxPlayers) return &g_anim_p[entity_id];
+    int ei = entity_id - cr::config::kMaxPlayers;
+    if (ei < cr::config::kMaxEnemies) return &g_anim_e[ei];
+    return nullptr;
+}
+
+void update_anim_from_snapshot(const Snapshot& s) {
+    int total = (s.log_tail - s.log_head + cr::config::kLogRingCap)
+                % cr::config::kLogRingCap;
+    std::int64_t now = now_monotonic_ns_ui();
+    std::uint32_t newest_turn_seen = g_last_seen_log_turn;
+    for (int k = 0; k < total; ++k) {
+        int idx = (s.log_head + k) % cr::config::kLogRingCap;
+        const auto& le = s.log[idx];
+        if (le.turn <= g_last_seen_log_turn) continue;
+        if (le.turn > newest_turn_seen) newest_turn_seen = le.turn;
+
+        if (auto* a = anim_for(le.actor_id)) {
+            a->act_started_ns = now;
+            a->last_action    = le.type;
+            a->target_id      = le.target_id;
+        }
+        // Damage events also flash the target.
+        if ((le.type == cr::ActionType::Strike
+          || le.type == cr::ActionType::UseWeapon)
+            && le.value > 0) {
+            if (auto* t = anim_for(le.target_id)) {
+                t->hit_started_ns = now;
+            }
+        }
+    }
+    g_last_seen_log_turn = newest_turn_seen;
+
+    if (s.pending_drops_count > g_last_drop_count) {
+        g_drop_anim_started_ns = now;
+    }
+    g_last_drop_count = s.pending_drops_count;
+}
+
 void take_snapshot(cr::GameState* gs, Snapshot* s) {
     pthread_mutex_lock(&gs->mtx);
     s->phase                = gs->phase;
@@ -213,8 +269,12 @@ void draw_text(sf::RenderTarget& w, sf::Font& f, const std::string& s,
     sf::Text t;
     t.setFont(f);
     t.setCharacterSize(size);
-    t.setFillColor(color);
     t.setString(s);
+    // 1-pixel drop shadow for readability over busy backgrounds.
+    t.setFillColor(sf::Color(0, 0, 0, 180));
+    t.setPosition(x + 1.f, y + 1.f);
+    w.draw(t);
+    t.setFillColor(color);
     t.setPosition(x, y);
     w.draw(t);
 }
@@ -252,6 +312,67 @@ void draw_entity_box(sf::RenderTarget& w, sf::Font& f, bool has_font,
                      const Assets& assets,
                      const cr::Entity& e, float x, float y, bool is_player,
                      int idx_in_faction) {
+    // ---- Animation offsets ----
+    std::int64_t now = now_monotonic_ns_ui();
+    EntityAnim* anim = is_player
+        ? (idx_in_faction >= 0 && idx_in_faction < cr::config::kMaxPlayers
+              ? &g_anim_p[idx_in_faction] : nullptr)
+        : (idx_in_faction >= 0 && idx_in_faction < cr::config::kMaxEnemies
+              ? &g_anim_e[idx_in_faction] : nullptr);
+
+    float bob_y = 0.f, lunge_x = 0.f, lunge_y = 0.f;
+    float hit_tint = 0.f;
+    sf::Color tint = sf::Color::White;
+
+    // Idle bob — gentle 1.5px sin sway, phase-offset by entity id for variety.
+    if (e.state != cr::EntityState::Dead) {
+        bob_y = std::sin((float)now * 1.0e-9f * 2.5f + (float)e.id * 0.7f) * 1.5f;
+    }
+
+    // Attack lunge — 350ms half-sin pulse toward enemies' row.
+    if (anim && anim->act_started_ns > 0) {
+        float elapsed_ms = (float)(now - anim->act_started_ns) / 1.0e6f;
+        if (elapsed_ms < 350.f) {
+            float t     = elapsed_ms / 350.f;
+            float curve = std::sin(t * 3.14159265f);
+            float dir   = is_player ? +1.f : -1.f;  // toward opposite row
+            switch (anim->last_action) {
+                case cr::ActionType::Strike:
+                case cr::ActionType::UseWeapon:
+                case cr::ActionType::Exhaust:
+                    lunge_y = curve * 22.f * dir; break;
+                case cr::ActionType::Heal:
+                    lunge_y = -curve * 14.f;
+                    tint    = sf::Color(180, 255, 180);
+                    break;
+                case cr::ActionType::Pickup:
+                case cr::ActionType::SwapIn:
+                    lunge_y = -curve * 8.f; break;
+                case cr::ActionType::LockArtifact:
+                case cr::ActionType::ReleaseArtifact:
+                    lunge_y = -curve * 6.f;
+                    tint    = sf::Color(255, 220, 120);
+                    break;
+                default: break;
+            }
+        }
+    }
+
+    // Hit flash — red tint for 250ms after damage taken.
+    if (anim && anim->hit_started_ns > 0) {
+        float elapsed_ms = (float)(now - anim->hit_started_ns) / 1.0e6f;
+        if (elapsed_ms < 250.f) {
+            hit_tint = 1.f - elapsed_ms / 250.f;
+        }
+    }
+    if (hit_tint > 0.f) {
+        sf::Uint8 mix = (sf::Uint8)(hit_tint * 200.f);
+        tint = sf::Color(255, (sf::Uint8)(255 - mix), (sf::Uint8)(255 - mix));
+    }
+
+    float dx = x + lunge_x;
+    float dy = y + bob_y + lunge_y;
+
     bool drew_sprite = false;
     if (is_player && assets.player_ok && idx_in_faction >= 0
         && idx_in_faction < cr::config::kMaxPlayers) {
@@ -260,9 +381,11 @@ void draw_entity_box(sf::RenderTarget& w, sf::Font& f, bool has_font,
         if (b.width > 0 && b.height > 0) {
             spr.setScale(60.f / b.width, 60.f / b.height);
         }
-        spr.setPosition(x, y);
+        spr.setPosition(dx, dy);
         if (e.state == cr::EntityState::Dead) {
             spr.setColor(sf::Color(120, 120, 120));  // desaturate
+        } else {
+            spr.setColor(tint);
         }
         w.draw(spr);
         drew_sprite = true;
@@ -272,16 +395,22 @@ void draw_entity_box(sf::RenderTarget& w, sf::Font& f, bool has_font,
         if (b.width > 0 && b.height > 0) {
             spr.setScale(60.f / b.width, 60.f / b.height);
         }
-        spr.setPosition(x, y);
+        spr.setPosition(dx, dy);
         if (e.state == cr::EntityState::Dead) {
             spr.setColor(sf::Color(120, 120, 120));
+        } else {
+            spr.setColor(tint);
         }
         w.draw(spr);
         drew_sprite = true;
     }
 
+    // For the rest of the box (border, name tag, bars), use the animated
+    // position too so the border tracks the sprite.
+    x = dx;
+    y = dy;
+
     if (!drew_sprite) {
-        // Fallback: colored rectangle
         sf::Color fill = e.state == cr::EntityState::Dead
             ? sf::Color(80, 80, 80)
             : (is_player ? sf::Color(60, 100, 220) : sf::Color(200, 60, 60));
@@ -400,15 +529,33 @@ void draw_pending_drops_shelf(sf::RenderTarget& w, sf::Font& f, bool has_font,
     const int x0 = 12, y0 = 60, sw = 28, sh = 28;
     if (has_font) draw_text(w, f, "DROPS:", x0, y0 + 6, 13,
                             sf::Color(255, 230, 100));
+
+    std::int64_t now = now_monotonic_ns_ui();
+    float pop_t = -1.f;
+    if (g_drop_anim_started_ns > 0) {
+        float elapsed_ms = (float)(now - g_drop_anim_started_ns) / 1.0e6f;
+        if (elapsed_ms < 600.f) pop_t = elapsed_ms / 600.f;
+    }
+
     for (int i = 0; i < s.pending_drops_count
                   && i < cr::config::kMaxPendingDrops; ++i) {
         int wid = s.pending_drops[i].weapon_id;
         sf::Color fill = weapon_color(wid);
-        draw_rect(w, x0 + 60 + i * sw, y0 + 4, sw - 2, sh, fill,
+        // The newest drop is at index pending_drops_count-1; pop it.
+        bool is_newest = (i == s.pending_drops_count - 1);
+        float scale = 1.f;
+        if (is_newest && pop_t >= 0.f) {
+            scale = 1.f + 0.4f * std::sin(pop_t * 3.14159265f);
+        }
+        float w2 = (sw - 2) * scale;
+        float h2 = sh * scale;
+        float cx = x0 + 60 + i * sw + (sw - 2) * 0.5f;
+        float cy = y0 + 4 + sh * 0.5f;
+        draw_rect(w, cx - w2 * 0.5f, cy - h2 * 0.5f, w2, h2, fill,
                   sf::Color(255, 230, 100), 2.f);
         if (has_font) {
             draw_text(w, f, weapon_abbrev(wid),
-                      x0 + 60 + i * sw + 8, y0 + 8, 14,
+                      cx - 4, cy - 8, 14,
                       sf::Color(20, 20, 30));
         }
     }
@@ -633,6 +780,7 @@ void* render_thread(void* arg) {
         if (!window.isOpen()) break;
 
         take_snapshot(gs, &snap);
+        update_anim_from_snapshot(snap);
         window.clear(sf::Color(8, 8, 12));
         if (has_font) {
             draw_header(window, font, snap, fps_smooth);
