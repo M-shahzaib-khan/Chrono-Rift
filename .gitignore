@@ -4,3 +4,7 @@ asp/asp
 *.o
 *.obj
 .DS_Store
+
+# Raw Spriters Resource sheets we crop from — kept locally for future
+# frame extraction, but not committed (large + Square Enix copyright).
+assets/_sources/
