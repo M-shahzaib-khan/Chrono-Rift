@@ -45,7 +45,11 @@ bool load_font(sf::Font& font, const char* asset_prefix) {
 struct Assets {
     sf::Texture bg;
     sf::Texture player[cr::config::kMaxPlayers];
+    sf::Texture player_atk[cr::config::kMaxPlayers];
+    bool        player_atk_ok[cr::config::kMaxPlayers] = {false, false, false, false};
     sf::Texture enemy[3];   // m1, m2, m3 cycled
+    sf::Texture enemy_atk[3];
+    bool        enemy_atk_ok[3] = {false, false, false};
     sf::Texture cursor;
     bool        bg_ok      = false;
     bool        player_ok  = false;  // all four loaded
@@ -91,14 +95,27 @@ bool load_assets(Assets& a) {
     a.player_ok &= a.player[2].loadFromFile(path("players/p2.png"));
     a.player_ok &= a.player[3].loadFromFile(path("players/p3.png"));
 
+    // Optional attack-pose variants. Missing files are fine — we just
+    // fall back to the idle frame during lunge.
+    a.player_atk_ok[0] = a.player_atk[0].loadFromFile(path("players/p0_atk.png"));
+    a.player_atk_ok[1] = a.player_atk[1].loadFromFile(path("players/p1_atk.png"));
+    a.player_atk_ok[2] = a.player_atk[2].loadFromFile(path("players/p2_atk.png"));
+    a.player_atk_ok[3] = a.player_atk[3].loadFromFile(path("players/p3_atk.png"));
+
     a.enemy_ok = true;
     a.enemy_ok &= a.enemy[0].loadFromFile(path("enemies/m1.png"));
     a.enemy_ok &= a.enemy[1].loadFromFile(path("enemies/m2.png"));
     a.enemy_ok &= a.enemy[2].loadFromFile(path("enemies/m3.png"));
 
+    a.enemy_atk_ok[0] = a.enemy_atk[0].loadFromFile(path("enemies/m1_atk.png"));
+    a.enemy_atk_ok[1] = a.enemy_atk[1].loadFromFile(path("enemies/m2_atk.png"));
+    a.enemy_atk_ok[2] = a.enemy_atk[2].loadFromFile(path("enemies/m3_atk.png"));
+
     for (auto* t : {&a.bg, &a.cursor,
                     &a.player[0], &a.player[1], &a.player[2], &a.player[3],
-                    &a.enemy[0], &a.enemy[1], &a.enemy[2]}) {
+                    &a.player_atk[0], &a.player_atk[1], &a.player_atk[2], &a.player_atk[3],
+                    &a.enemy[0], &a.enemy[1], &a.enemy[2],
+                    &a.enemy_atk[0], &a.enemy_atk[1], &a.enemy_atk[2]}) {
         t->setSmooth(false);
     }
     return a.bg_ok || a.player_ok || a.enemy_ok;
@@ -308,6 +325,21 @@ sf::Color hp_color(int hp, int max) {
     return sf::Color(220, 60, 60);
 }
 
+// Screen-space center of an entity's sprite box, by entity id. Mirrors
+// the draw_arena() layout. Used by the lunge code to aim at the actual
+// target instead of "the opposite row, generically."
+sf::Vector2f screen_center_for_id(int entity_id) {
+    if (entity_id < 0) return { -1.f, -1.f };
+    if (entity_id < cr::config::kMaxPlayers) {
+        return { 60.f + entity_id * 120.f + 30.f, 200.f + 30.f };
+    }
+    int ei = entity_id - cr::config::kMaxPlayers;
+    if (ei < cr::config::kMaxEnemies) {
+        return { 60.f + ei * 90.f + 30.f, 320.f + 30.f };
+    }
+    return { -1.f, -1.f };
+}
+
 void draw_entity_box(sf::RenderTarget& w, sf::Font& f, bool has_font,
                      const Assets& assets,
                      const cr::Entity& e, float x, float y, bool is_player,
@@ -329,18 +361,27 @@ void draw_entity_box(sf::RenderTarget& w, sf::Font& f, bool has_font,
         bob_y = std::sin((float)now * 1.0e-9f * 2.5f + (float)e.id * 0.7f) * 1.5f;
     }
 
-    // Attack lunge — 350ms half-sin pulse toward enemies' row.
+    // Attack lunge — 600ms total, walks toward target then snaps back.
+    // Real-target version: sprite moves a percentage of the way toward
+    // the target's screen position, peaks at the apex of a half-sin
+    // curve, then returns. Damage-dealing actions reach further than
+    // utility actions.
+    bool in_attack_window = false;
+    float atk_phase = 0.f;  // 0..1 across the lunge
     if (anim && anim->act_started_ns > 0) {
+        const float total_ms = 600.f;
         float elapsed_ms = (float)(now - anim->act_started_ns) / 1.0e6f;
-        if (elapsed_ms < 350.f) {
-            float t     = elapsed_ms / 350.f;
-            float curve = std::sin(t * 3.14159265f);
-            float dir   = is_player ? +1.f : -1.f;  // toward opposite row
+        if (elapsed_ms < total_ms) {
+            in_attack_window = true;
+            atk_phase = elapsed_ms / total_ms;
+            float curve = std::sin(atk_phase * 3.14159265f);
+
+            float reach_pct = 0.f;
             switch (anim->last_action) {
                 case cr::ActionType::Strike:
                 case cr::ActionType::UseWeapon:
                 case cr::ActionType::Exhaust:
-                    lunge_y = curve * 22.f * dir; break;
+                    reach_pct = 0.55f; break;
                 case cr::ActionType::Heal:
                     lunge_y = -curve * 14.f;
                     tint    = sf::Color(180, 255, 180);
@@ -354,6 +395,24 @@ void draw_entity_box(sf::RenderTarget& w, sf::Font& f, bool has_font,
                     tint    = sf::Color(255, 220, 120);
                     break;
                 default: break;
+            }
+
+            if (reach_pct > 0.f) {
+                sf::Vector2f my_center(x + 30.f, y + 30.f);
+                sf::Vector2f tgt = screen_center_for_id(anim->target_id);
+                if (tgt.x > 0.f) {
+                    sf::Vector2f d(tgt.x - my_center.x, tgt.y - my_center.y);
+                    float len = std::sqrt(d.x * d.x + d.y * d.y);
+                    if (len > 1.f) { d.x /= len; d.y /= len; }
+                    float reach = len * reach_pct;
+                    if (reach > 90.f) reach = 90.f;  // don't overshoot
+                    lunge_x = curve * d.x * reach;
+                    lunge_y = curve * d.y * reach;
+                } else {
+                    // No specific target — fall back to direction-based lunge.
+                    float dir = is_player ? +1.f : -1.f;
+                    lunge_y = curve * 22.f * dir;
+                }
             }
         }
     }
@@ -373,10 +432,27 @@ void draw_entity_box(sf::RenderTarget& w, sf::Font& f, bool has_font,
     float dx = x + lunge_x;
     float dy = y + bob_y + lunge_y;
 
+    // Pick the right texture: idle by default, swap to atk during the
+    // middle 40% of the attack window (t = 0.3..0.7) so the slash hits
+    // at the apex.
+    auto is_swing_action = [](cr::ActionType t) {
+        return t == cr::ActionType::Strike
+            || t == cr::ActionType::UseWeapon
+            || t == cr::ActionType::Exhaust;
+    };
+    bool use_atk_tex = false;
+    if (in_attack_window && anim && is_swing_action(anim->last_action)
+        && atk_phase >= 0.30f && atk_phase <= 0.70f) {
+        use_atk_tex = true;
+    }
+
     bool drew_sprite = false;
     if (is_player && assets.player_ok && idx_in_faction >= 0
         && idx_in_faction < cr::config::kMaxPlayers) {
-        sf::Sprite spr(assets.player[idx_in_faction]);
+        const sf::Texture& tex = (use_atk_tex && assets.player_atk_ok[idx_in_faction])
+            ? assets.player_atk[idx_in_faction]
+            : assets.player[idx_in_faction];
+        sf::Sprite spr(tex);
         sf::FloatRect b = spr.getLocalBounds();
         if (b.width > 0 && b.height > 0) {
             spr.setScale(60.f / b.width, 60.f / b.height);
@@ -390,7 +466,11 @@ void draw_entity_box(sf::RenderTarget& w, sf::Font& f, bool has_font,
         w.draw(spr);
         drew_sprite = true;
     } else if (!is_player && assets.enemy_ok && idx_in_faction >= 0) {
-        sf::Sprite spr(assets.enemy[idx_in_faction % 3]);
+        int ei = idx_in_faction % 3;
+        const sf::Texture& tex = (use_atk_tex && assets.enemy_atk_ok[ei])
+            ? assets.enemy_atk[ei]
+            : assets.enemy[ei];
+        sf::Sprite spr(tex);
         sf::FloatRect b = spr.getLocalBounds();
         if (b.width > 0 && b.height > 0) {
             spr.setScale(60.f / b.width, 60.f / b.height);
@@ -417,9 +497,16 @@ void draw_entity_box(sf::RenderTarget& w, sf::Font& f, bool has_font,
         draw_rect(w, x, y, 60, 60, fill);
     }
 
-    // Stunned: thick purple border + countdown
+    // Stunned: a soft purple aura ring under the sprite + countdown.
+    // No more box outline around healthy entities — the sprite alone.
     if (e.state == cr::EntityState::Stunned) {
-        draw_rect(w, x, y, 60, 60, sf::Color::Transparent, sf::Color(180, 60, 220), 3.f);
+        sf::CircleShape ring(34.f);
+        ring.setOrigin(34.f, 34.f);
+        ring.setPosition(x + 30.f, y + 50.f);
+        ring.setFillColor(sf::Color::Transparent);
+        ring.setOutlineColor(sf::Color(180, 60, 220, 200));
+        ring.setOutlineThickness(2.f);
+        w.draw(ring);
         if (has_font) {
             std::int64_t now = now_monotonic_ns_ui();
             std::int64_t rem_ns = e.stun_unlock_ns - now;
@@ -427,29 +514,33 @@ void draw_entity_box(sf::RenderTarget& w, sf::Font& f, bool has_font,
             int rem_sec = (int)((rem_ns + 999999999LL) / 1000000000LL);
             char sbuf[16];
             std::snprintf(sbuf, sizeof(sbuf), "stun %ds", rem_sec);
-            draw_text(w, f, sbuf, x + 4, y + 30, 12, sf::Color(220, 160, 240));
+            draw_text(w, f, sbuf, x + 4, y + 64, 12, sf::Color(220, 160, 240));
         }
-    } else {
-        draw_rect(w, x, y, 60, 60, sf::Color::Transparent, sf::Color::Black, 1.f);
     }
 
+    // Faction-tinted name tag above the sprite head. No yellow-on-magenta
+    // anymore — players blue, enemies red, deads gray.
     if (has_font) {
         char buf[16];
         std::snprintf(buf, sizeof(buf), "%s%d", is_player ? "P" : "E", e.id);
-        draw_text(w, f, buf, x + 4, y + 4, 14, sf::Color::Yellow);
+        sf::Color tag = e.state == cr::EntityState::Dead
+            ? sf::Color(140, 140, 140)
+            : (is_player ? sf::Color(140, 200, 255) : sf::Color(255, 160, 140));
+        draw_text(w, f, buf, x + 22, y - 14, 12, tag);
     }
 
-    draw_bar(w, x, y + 64, 60, 5, e.hp,      e.max_hp,      hp_color(e.hp, e.max_hp));
-    draw_bar(w, x, y + 70, 60, 3, e.stamina, e.max_stamina, sf::Color(60, 200, 220));
+    draw_bar(w, x, y + 62, 60, 4, e.hp,      e.max_hp,      hp_color(e.hp, e.max_hp));
+    draw_bar(w, x, y + 67, 60, 3, e.stamina, e.max_stamina, sf::Color(60, 200, 220));
 
     if (e.state == cr::EntityState::Dead) {
+        // Big red X over the dead sprite — clearer than an invisible 60x60 box.
         sf::Vertex line1[] = {
-            {{x, y}, sf::Color::Black},
-            {{x + 60, y + 60}, sf::Color::Black}
+            {{x, y}, sf::Color(220, 60, 60, 220)},
+            {{x + 60, y + 60}, sf::Color(220, 60, 60, 220)}
         };
         sf::Vertex line2[] = {
-            {{x + 60, y}, sf::Color::Black},
-            {{x, y + 60}, sf::Color::Black}
+            {{x + 60, y}, sf::Color(220, 60, 60, 220)},
+            {{x, y + 60}, sf::Color(220, 60, 60, 220)}
         };
         w.draw(line1, 2, sf::Lines);
         w.draw(line2, 2, sf::Lines);

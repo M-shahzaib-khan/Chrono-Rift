@@ -8,3 +8,7 @@ asp/asp
 # Raw Spriters Resource sheets we crop from — kept locally for future
 # frame extraction, but not committed (large + Square Enix copyright).
 assets/_sources/
+
+# Working directory for the blob-extractor pipeline. Contact sheets +
+# every individual blob; we only commit the few PNGs we actually use.
+assets/_blobs/
