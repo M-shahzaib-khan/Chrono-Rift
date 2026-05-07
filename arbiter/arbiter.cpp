@@ -16,6 +16,7 @@
 #include <signal.h>
 #include <sys/mman.h>
 #include <sys/stat.h>
+#include <sys/time.h>
 #include <unistd.h>
 
 namespace cr_arb {
@@ -23,9 +24,22 @@ namespace cr_arb {
 cr::GameState* g_state = nullptr;
 volatile sig_atomic_t g_shutdown = 0;
 
+inline std::int64_t now_monotonic_ns();  // forward decl
+
 void on_term(int) {
     g_shutdown = 1;
     if (g_state) g_state->shutdown_flag = 1;
+}
+
+// SIGALRM handler — Spec §8 Ultimate Ability resume. Fires when the
+// 10-sec setitimer expires. kill() and writes to volatile sig_atomic_t
+// are async-signal-safe. We do NOT touch any pthread_mutex from here.
+void on_alarm(int) {
+    cr::GameState* gs = g_state;
+    if (!gs) return;
+    pid_t asp = gs->asp_pid;
+    if (asp > 0) kill(asp, SIGCONT);
+    gs->ultimate_active = false;
 }
 
 bool install_signals() {
@@ -35,6 +49,12 @@ bool install_signals() {
     sigemptyset(&sa.sa_mask);
     if (sigaction(SIGTERM, &sa, nullptr) != 0) return false;
     if (sigaction(SIGINT,  &sa, nullptr) != 0) return false;
+
+    struct sigaction sa_alrm;
+    std::memset(&sa_alrm, 0, sizeof(sa_alrm));
+    sa_alrm.sa_handler = on_alarm;
+    sigemptyset(&sa_alrm.sa_mask);
+    if (sigaction(SIGALRM, &sa_alrm, nullptr) != 0) return false;
     return true;
 }
 
@@ -171,6 +191,54 @@ int release_artifact_locked(cr::GameState* gs, int holder_id, int art_id) {
     }
     row.held_by = -1;
     return -1;
+}
+
+// Spec §8 — fire Ultimate Ability: SIGSTOP the ASP, schedule SIGALRM
+// at +kUltimateSuspendSec via setitimer. The SIGALRM handler will
+// SIGCONT the ASP. No flag-polling for the suspension itself.
+// Caller must NOT hold any mutex (kill/setitimer are signal-safe but
+// we want to avoid starving other waiters).
+void fire_ultimate(cr::GameState* gs, int holder_id) {
+    pthread_mutex_lock(&gs->mtx);
+    gs->ultimate_active    = true;
+    gs->ultimate_resume_ns = now_monotonic_ns()
+        + (std::int64_t)cr::config::kUltimateSuspendSec * 1000000000LL;
+    pid_t asp = gs->asp_pid;
+    pthread_mutex_unlock(&gs->mtx);
+
+    if (asp > 0) kill(asp, SIGSTOP);
+
+    struct itimerval it;
+    std::memset(&it, 0, sizeof(it));
+    it.it_value.tv_sec  = cr::config::kUltimateSuspendSec;
+    it.it_value.tv_usec = 0;
+    setitimer(ITIMER_REAL, &it, nullptr);
+
+    std::printf("arbiter: *** ULTIMATE ABILITY by P%d -- ASP suspended for %d sec ***\n",
+                holder_id, cr::config::kUltimateSuspendSec);
+    std::fflush(stdout);
+}
+
+// Returns the player id that just triggered (rising edge of "holds both
+// Solar Core AND Lunar Blade locks"), or -1 if no trigger this call.
+// Stateful: a static variable tracks the last-known holder so we only
+// fire on the transition into the both-held condition.
+// Single-threaded (called only from main scheduler loop).
+int evaluate_ultimate_trigger(cr::GameState* gs) {
+    static int s_prev_holder = -1;
+    int p_both = -1;
+    pthread_mutex_lock(&gs->resources.mtx);
+    int sc = gs->resources.rows[cr::config::kArtSolarCore ].held_by;
+    int lb = gs->resources.rows[cr::config::kArtLunarBlade].held_by;
+    pthread_mutex_unlock(&gs->resources.mtx);
+    if (sc >= 0 && sc < cr::config::kMaxPlayers && sc == lb) p_both = sc;
+
+    int trigger = -1;
+    if (p_both >= 0 && s_prev_holder != p_both && !gs->ultimate_active) {
+        trigger = p_both;
+    }
+    s_prev_holder = p_both;
+    return trigger;
 }
 
 // Auto-release every artifact held by entity (death / forced release).
@@ -889,11 +957,25 @@ int main() {
         sem_timedwait(&e->done_sem, &done_deadline);
 
         cr_arb::apply_action(gs, e, a);
+
+        int ult_holder = cr_arb::evaluate_ultimate_trigger(gs);
+        if (ult_holder >= 0) cr_arb::fire_ultimate(gs, ult_holder);
     }
 
 teardown:
     std::printf("arbiter: shutting down\n"); std::fflush(stdout);
     gs->shutdown_flag = 1;
+
+    // Cancel any pending Ultimate Ability timer and resume ASP if it
+    // was SIGSTOP'd, otherwise ASP can never observe shutdown_flag.
+    {
+        struct itimerval zero;
+        std::memset(&zero, 0, sizeof(zero));
+        setitimer(ITIMER_REAL, &zero, nullptr);
+        if (gs->asp_pid > 0) kill(gs->asp_pid, SIGCONT);
+        gs->ultimate_active = false;
+    }
+
     cr_arb::wake_all_for_shutdown(gs);
 
     timespec drain = {0, 300000000L};
