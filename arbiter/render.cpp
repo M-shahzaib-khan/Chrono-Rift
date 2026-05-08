@@ -686,9 +686,25 @@ void draw_header(sf::RenderTarget& w, sf::Font& f, const Snapshot& s, float fps)
 
 void draw_pending_drops_shelf(sf::RenderTarget& w, sf::Font& f, bool has_font,
                               const Snapshot& s) {
-    if (s.pending_drops_count <= 0) return;
-    const int x0 = 12, y0 = 60, sw = 28, sh = 28;
-    if (has_font) draw_text(w, f, "DROPS:", x0, y0 + 6, 13, sf::Color(255, 230, 100));
+    // Always-visible panel so the player knows where dropped weapons land.
+    const int sw = 36, sh = 36;
+    const int panel_x = 280, panel_y = 60, panel_w = 580, panel_h = 60;
+    draw_rect(w, panel_x, panel_y, panel_w, panel_h,
+              sf::Color(28, 22, 12), sf::Color(180, 140, 70), 2.f);
+    if (has_font) {
+        draw_text(w, f, "ENEMY DROPS",
+                  panel_x + 8, panel_y + 4, 13, sf::Color(255, 220, 120));
+        draw_text(w, f, "press  p <i>  on your turn",
+                  panel_x + 8, panel_y + 22, 11, sf::Color(180, 180, 200));
+    }
+    if (s.pending_drops_count <= 0) {
+        if (has_font) {
+            draw_text(w, f, "(none yet)",
+                      panel_x + 200, panel_y + 22, 13, sf::Color(120, 120, 140));
+        }
+        return;
+    }
+    const int x0 = panel_x + 200, y0 = panel_y + 12;
 
     std::int64_t now = now_monotonic_ns_ui();
     const float arc_ms = 700.f;
@@ -698,9 +714,10 @@ void draw_pending_drops_shelf(sf::RenderTarget& w, sf::Font& f, bool has_font,
         int wid = s.pending_drops[i].weapon_id;
         sf::Color fill = weapon_color(wid);
 
-        // Resting position in the shelf for this slot.
-        float target_x = x0 + 60 + i * sw + (sw - 2) * 0.5f;
-        float target_y = y0 + 4 + sh * 0.5f;
+        // Resting position in the shelf for this slot. Spacing wider than chip
+        // so the index label fits underneath without overlapping.
+        float target_x = x0 + i * (sw + 14) + sw * 0.5f;
+        float target_y = y0 + sh * 0.5f;
         float draw_cx = target_x;
         float draw_cy = target_y;
         float scale   = 1.f;
@@ -747,15 +764,22 @@ void draw_pending_drops_shelf(sf::RenderTarget& w, sf::Font& f, bool has_font,
                   fill, sf::Color(255, 230, 100), 2.f);
         if (has_font) {
             draw_text(w, f, weapon_abbrev(wid),
-                      draw_cx - 4, draw_cy - 8, 14, sf::Color(20, 20, 30));
+                      draw_cx - 5, draw_cy - 10, 18, sf::Color(20, 20, 30));
+            // Index label so the player knows which `p <i>` to type.
+            char ix[8];
+            std::snprintf(ix, sizeof(ix), "p %d", i);
+            draw_text(w, f, ix, target_x - 8, target_y + sh * 0.5f + 2,
+                      11, sf::Color(255, 220, 140));
         }
     }
 }
 
 void draw_inventory_strip(sf::RenderTarget& w, sf::Font& f, bool has_font,
                           const Snapshot& s) {
-    const int x0 = 12, y0 = 384, sw = 18, sh = 22;
-    if (has_font) draw_text(w, f, "P0 INV", x0, y0 - 16, 12,
+    // Sits inside the bottom-left STATUS panel (y >= 416), below the per-entity
+    // status text rows so it never overlaps the enemy sprites in the arena.
+    const int x0 = 12, y0 = 686, sw = 18, sh = 22;
+    if (has_font) draw_text(w, f, "P0 INV (20 slots)", x0, y0 - 16, 12,
                             sf::Color(180, 180, 200));
     if (s.num_players <= 0) return;
     const cr::Entity& p = s.players[0];
