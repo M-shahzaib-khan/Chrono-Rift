@@ -413,7 +413,7 @@ void roll_world(cr::GameState* gs) {
 std::deque<int> g_ready_queue;
 bool g_in_queue[cr::config::kMaxEntities] = {false};
 
-void enqueue_if_full(cr::GameState* gs, cr::Entity& e) {
+void enqueue_if_full(cr::GameState* /*gs*/, cr::Entity& e) {
     if (e.state == cr::EntityState::Dead) return;
     if (e.state == cr::EntityState::Stunned) return;  // stunned entities cannot act
     if (e.stamina < e.max_stamina) return;

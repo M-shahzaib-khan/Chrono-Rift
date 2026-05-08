@@ -15,13 +15,14 @@ slice contradicts something here, update this file first.
 - **Numeric roll for code:** `850` (the trailing 4-digit numeric tail of
   `23i-0850`). All §10 stat formulas use this number; it is hard-coded
   as `cr::config::kRollNo = 850` in `config.h`.
-- **Submission folder name (per General Instructions):**
-  `BCS <Section>_23i-0850_Shahzaib Khan` — section letter still TBD,
-  blocker for the eventual zip step. 20% deduction if naming wrong.
+- **Submission folder / zip name (confirmed 2026-05-09):**
+  `D_23i-0850_ShahzaibKhan_23i-0701_UmarHussain` — Section D group of
+  two with partner Umar Hussain (`23i-0701`). 20% deduction if naming
+  wrong.
 - **Course:** CS 2006 Operating Systems, Spring 2026 (BS-CS, FAST).
 - **Deadline:** 10 May 2026, 23:59 PST. Hard cutoff, no extensions.
-- **Group:** 1–2 members allowed; cross-section pairs banned. Solo is
-  permitted situationally.
+- **Group:** Shahzaib Khan (23i-0850) + Umar Hussain (23i-0701),
+  both Section D.
 
 ---
 
@@ -387,7 +388,7 @@ defaults.
   zipping. Spec: "will be deleted before grading."
 - Submission zip excludes `claude.md`, the spec PDF, the Docker guide
   DOCX, and any `.git`. Only the prescribed files plus `report.pdf`.
-- Zip name and folder name: `BCS <Section>_23i-0850_Shahzaib Khan.zip`.
+- Zip name and folder name: `D_23i-0850_ShahzaibKhan_23i-0701_UmarHussain.zip`.
 
 ---
 
@@ -403,7 +404,7 @@ defaults.
 | Solar Core / Lunar Blade roles | Both weapons (in inventory) and artifacts (lock to use) | §6 + §7 read together |
 | Arbiter shm ownership          | Sole `O_CREAT|O_EXCL` + `shm_unlink` caller | Avoids double-create races |
 | Render toolkit                 | SFML (default in Dockerfile)              | Guide ships SFML; UI panels easier than ncurses |
-| Submission section letter      | TBD                                       | **Blocker** — user must confirm before zipping |
+| Submission section letter      | **D** (group of 2 with 23i-0701)          | Confirmed 2026-05-09; zip name `D_23i-0850_ShahzaibKhan_23i-0701_UmarHussain.zip` |
 
 ---
 
