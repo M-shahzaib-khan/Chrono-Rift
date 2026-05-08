@@ -785,10 +785,12 @@ void draw_pending_drops_shelf(sf::RenderTarget& w, sf::Font& f, bool has_font,
 
 void draw_inventory_strip(sf::RenderTarget& w, sf::Font& f, bool has_font,
                           const Snapshot& s) {
-    // Lives inside the STATUS panel (y >= 416). Empty slots are NOT drawn —
-    // we only paint chips for weapons P0 actually holds, so when the
-    // inventory is empty there's no row of dark squares cluttering the view.
-    const int x0 = 12, y0 = 686, sw = 26, sh = 24;
+    // Dedicated panel on the right side, between the ARTIFACTS box (ends y=370)
+    // and the ACTION LOG (starts y=416). Always visible, never overlapped by
+    // status text rows that depend on party size.
+    const int panel_x = 880, panel_y = 376, panel_w = 400, panel_h = 38;
+    draw_rect(w, panel_x, panel_y, panel_w, panel_h,
+              sf::Color(20, 18, 32), sf::Color(120, 120, 180), 1.5f);
     if (!has_font || s.num_players <= 0) return;
 
     const cr::Entity& p = s.players[0];
@@ -797,43 +799,40 @@ void draw_inventory_strip(sf::RenderTarget& w, sf::Font& f, bool has_font,
         if (p.inventory.slots[i] >= 0) used++;
     }
     char label[64];
-    std::snprintf(label, sizeof(label),
-                  "P0 weapons in inventory  (%d / %d slots used)",
+    std::snprintf(label, sizeof(label), "P0 INVENTORY  (%d / %d)",
                   used, cr::config::kInventorySlots);
-    draw_text(w, f, label, x0, y0 - 16, 12, sf::Color(180, 180, 200));
+    draw_text(w, f, label, panel_x + 8, panel_y + 4, 12,
+              sf::Color(255, 220, 120));
 
     if (used == 0) {
-        draw_text(w, f,
-                  "no weapons yet  -  enemy drops appear in the DROPS panel above",
-                  x0, y0 + 4, 12, sf::Color(120, 120, 140));
+        draw_text(w, f, "no weapons yet  -  pick from DROPS",
+                  panel_x + 8, panel_y + 20, 11, sf::Color(160, 160, 180));
         return;
     }
 
+    // Chips (one per contiguous weapon run, with xN span hint).
+    const int sw = 22, sh = 16;
     int draw_idx = 0;
     int last_wid = -2;
     for (int i = 0; i < cr::config::kInventorySlots; ++i) {
         int wid = p.inventory.slots[i];
         if (wid < 0) continue;
-        // Collapse contiguous runs of the same weapon (Solar Core occupies
-        // 10 slots) into one chip with a span hint, so a full Solar Core
-        // doesn't look like 10 identical chips.
         if (wid == last_wid) continue;
         last_wid = wid;
-
         int span = 1;
         for (int j = i + 1; j < cr::config::kInventorySlots
                           && p.inventory.slots[j] == wid; ++j) span++;
 
-        float cx = x0 + draw_idx * (sw + 6);
+        float cx = panel_x + 160 + draw_idx * (sw + 14);
         sf::Color fill = weapon_color(wid);
-        draw_rect(w, cx, y0, sw, sh, fill,
-                  sf::Color(255, 230, 100), 1.5f);
-        draw_text(w, f, weapon_abbrev(wid), cx + 8, y0 + 2,
-                  16, sf::Color(20, 20, 30));
-        char span_lbl[16];
+        draw_rect(w, cx, panel_y + 18, sw, sh, fill,
+                  sf::Color(255, 230, 100), 1.f);
+        draw_text(w, f, weapon_abbrev(wid), cx + 6, panel_y + 18,
+                  13, sf::Color(20, 20, 30));
+        char span_lbl[8];
         std::snprintf(span_lbl, sizeof(span_lbl), "x%d", span);
-        draw_text(w, f, span_lbl, cx + 2, y0 + sh + 1,
-                  10, sf::Color(180, 180, 200));
+        draw_text(w, f, span_lbl, cx + sw + 1, panel_y + 19,
+                  11, sf::Color(180, 200, 220));
         draw_idx++;
     }
 }
