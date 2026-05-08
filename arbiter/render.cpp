@@ -434,6 +434,7 @@ void draw_bar(sf::RenderTarget& w, float x, float y, float ww, float h,
     draw_rect(w, x, y, ww * frac, h, fill);
 }
 
+
 sf::Color hp_color(int hp, int max) {
     if (max <= 0) return sf::Color(80, 80, 80);
     float frac = (float)hp / (float)max;
@@ -442,14 +443,21 @@ sf::Color hp_color(int hp, int max) {
     return sf::Color(220, 60, 60);
 }
 
+// Centered layout: 4 players at top of the 880-wide arena, 9 enemies just
+// below them. Both rows are horizontally centered so the screen feels
+// balanced no matter the party size.
 sf::Vector2f screen_center_for_id(int entity_id) {
     if (entity_id < 0) return { -1.f, -1.f };
     if (entity_id < cr::config::kMaxPlayers) {
-        return { 60.f + entity_id * 120.f + 30.f, 200.f + 30.f };
+        // Players: 4 slots, 120 px spacing = 480 px wide. Center in 880-wide arena.
+        const float x0 = 220.f;
+        return { x0 + entity_id * 120.f + 30.f, 180.f + 30.f };
     }
     int ei = entity_id - cr::config::kMaxPlayers;
     if (ei < cr::config::kMaxEnemies) {
-        return { 60.f + ei * 90.f + 30.f, 320.f + 30.f };
+        // Enemies: 9 slots, 88 px spacing = 792 px wide. Center too.
+        const float x0 = 48.f;
+        return { x0 + ei * 88.f + 30.f, 330.f + 30.f };
     }
     return { -1.f, -1.f };
 }
@@ -686,25 +694,9 @@ void draw_header(sf::RenderTarget& w, sf::Font& f, const Snapshot& s, float fps)
 
 void draw_pending_drops_shelf(sf::RenderTarget& w, sf::Font& f, bool has_font,
                               const Snapshot& s) {
-    // Always-visible panel so the player knows where dropped weapons land.
-    const int sw = 36, sh = 36;
-    const int panel_x = 280, panel_y = 60, panel_w = 580, panel_h = 60;
-    draw_rect(w, panel_x, panel_y, panel_w, panel_h,
-              sf::Color(28, 22, 12), sf::Color(180, 140, 70), 2.f);
-    if (has_font) {
-        draw_text(w, f, "ENEMY DROPS",
-                  panel_x + 8, panel_y + 4, 13, sf::Color(255, 220, 120));
-        draw_text(w, f, "press  p <i>  on your turn",
-                  panel_x + 8, panel_y + 22, 11, sf::Color(180, 180, 200));
-    }
-    if (s.pending_drops_count <= 0) {
-        if (has_font) {
-            draw_text(w, f, "(none yet)",
-                      panel_x + 200, panel_y + 22, 13, sf::Color(120, 120, 140));
-        }
-        return;
-    }
-    const int x0 = panel_x + 200, y0 = panel_y + 12;
+    if (s.pending_drops_count <= 0) return;
+    const int x0 = 12, y0 = 60, sw = 28, sh = 28;
+    if (has_font) draw_text(w, f, "DROPS:", x0, y0 + 6, 13, sf::Color(255, 230, 100));
 
     std::int64_t now = now_monotonic_ns_ui();
     const float arc_ms = 700.f;
@@ -714,10 +706,9 @@ void draw_pending_drops_shelf(sf::RenderTarget& w, sf::Font& f, bool has_font,
         int wid = s.pending_drops[i].weapon_id;
         sf::Color fill = weapon_color(wid);
 
-        // Resting position in the shelf for this slot. Spacing wider than chip
-        // so the index label fits underneath without overlapping.
-        float target_x = x0 + i * (sw + 14) + sw * 0.5f;
-        float target_y = y0 + sh * 0.5f;
+        // Resting position in the shelf for this slot.
+        float target_x = x0 + 60 + i * sw + (sw - 2) * 0.5f;
+        float target_y = y0 + 4 + sh * 0.5f;
         float draw_cx = target_x;
         float draw_cy = target_y;
         float scale   = 1.f;
@@ -764,34 +755,63 @@ void draw_pending_drops_shelf(sf::RenderTarget& w, sf::Font& f, bool has_font,
                   fill, sf::Color(255, 230, 100), 2.f);
         if (has_font) {
             draw_text(w, f, weapon_abbrev(wid),
-                      draw_cx - 5, draw_cy - 10, 18, sf::Color(20, 20, 30));
-            // Index label so the player knows which `p <i>` to type.
-            char ix[8];
-            std::snprintf(ix, sizeof(ix), "p %d", i);
-            draw_text(w, f, ix, target_x - 8, target_y + sh * 0.5f + 2,
-                      11, sf::Color(255, 220, 140));
+                      draw_cx - 4, draw_cy - 8, 14, sf::Color(20, 20, 30));
         }
     }
 }
 
 void draw_inventory_strip(sf::RenderTarget& w, sf::Font& f, bool has_font,
                           const Snapshot& s) {
-    // Sits inside the bottom-left STATUS panel (y >= 416), below the per-entity
-    // status text rows so it never overlaps the enemy sprites in the arena.
-    const int x0 = 12, y0 = 686, sw = 18, sh = 22;
-    if (has_font) draw_text(w, f, "P0 INV (20 slots)", x0, y0 - 16, 12,
-                            sf::Color(180, 180, 200));
-    if (s.num_players <= 0) return;
+    // Lives inside the STATUS panel (y >= 416). Empty slots are NOT drawn —
+    // we only paint chips for weapons P0 actually holds, so when the
+    // inventory is empty there's no row of dark squares cluttering the view.
+    const int x0 = 12, y0 = 686, sw = 26, sh = 24;
+    if (!has_font || s.num_players <= 0) return;
+
     const cr::Entity& p = s.players[0];
+    int used = 0;
+    for (int i = 0; i < cr::config::kInventorySlots; ++i) {
+        if (p.inventory.slots[i] >= 0) used++;
+    }
+    char label[64];
+    std::snprintf(label, sizeof(label),
+                  "P0 weapons in inventory  (%d / %d slots used)",
+                  used, cr::config::kInventorySlots);
+    draw_text(w, f, label, x0, y0 - 16, 12, sf::Color(180, 180, 200));
+
+    if (used == 0) {
+        draw_text(w, f,
+                  "no weapons yet  -  enemy drops appear in the DROPS panel above",
+                  x0, y0 + 4, 12, sf::Color(120, 120, 140));
+        return;
+    }
+
+    int draw_idx = 0;
+    int last_wid = -2;
     for (int i = 0; i < cr::config::kInventorySlots; ++i) {
         int wid = p.inventory.slots[i];
-        sf::Color fill = (wid >= 0) ? weapon_color(wid) : sf::Color(28, 28, 38);
-        draw_rect(w, x0 + i * sw, y0, sw - 1, sh, fill,
-                  sf::Color(80, 80, 100), 1.f);
-        if (wid >= 0 && has_font) {
-            draw_text(w, f, weapon_abbrev(wid), x0 + i * sw + 5, y0 + 2,
-                      12, sf::Color(20, 20, 30));
-        }
+        if (wid < 0) continue;
+        // Collapse contiguous runs of the same weapon (Solar Core occupies
+        // 10 slots) into one chip with a span hint, so a full Solar Core
+        // doesn't look like 10 identical chips.
+        if (wid == last_wid) continue;
+        last_wid = wid;
+
+        int span = 1;
+        for (int j = i + 1; j < cr::config::kInventorySlots
+                          && p.inventory.slots[j] == wid; ++j) span++;
+
+        float cx = x0 + draw_idx * (sw + 6);
+        sf::Color fill = weapon_color(wid);
+        draw_rect(w, cx, y0, sw, sh, fill,
+                  sf::Color(255, 230, 100), 1.5f);
+        draw_text(w, f, weapon_abbrev(wid), cx + 8, y0 + 2,
+                  16, sf::Color(20, 20, 30));
+        char span_lbl[16];
+        std::snprintf(span_lbl, sizeof(span_lbl), "x%d", span);
+        draw_text(w, f, span_lbl, cx + 2, y0 + sh + 1,
+                  10, sf::Color(180, 180, 200));
+        draw_idx++;
     }
 }
 
@@ -844,14 +864,16 @@ void draw_arena(sf::RenderTarget& w, sf::Font& f, bool has_font,
     }
     if (has_font) draw_text(w, f, "ARENA", 8, 60, 14, sf::Color(255, 255, 180));
 
+    // Players: row centered horizontally above the enemy row.
     for (int i = 0; i < s.num_players; ++i) {
-        float x = 60 + i * 120;
-        float y = 200;
+        float x = 220 + i * 120;
+        float y = 180;
         draw_entity_box(w, f, has_font, assets, s.players[i], x, y, true, i);
     }
+    // Enemies: row centered horizontally just below the players.
     for (int i = 0; i < s.num_enemies; ++i) {
-        float x = 60 + i * 90;
-        float y = 320;
+        float x = 48 + i * 88;
+        float y = 330;
         draw_entity_box(w, f, has_font, assets, s.enemies[i], x, y, false, i);
     }
     // Death bursts on top of everyone.
