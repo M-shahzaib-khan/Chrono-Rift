@@ -48,12 +48,29 @@ void on_sigusr1(int) {
 InputToken parse_line(const std::string& line) {
     InputToken t = {'k', -1, -1};
     std::istringstream iss(line);
+    // Demo shortcut: a bare entity id like "5" or "  7  " means
+    // "auto-attack target N" (cmd='a'). The player thread will pick the
+    // best available action — locked artifact weapon if held, otherwise the
+    // highest-damage non-artifact weapon in inventory, otherwise plain
+    // Strike. Saves typing `u 0 5` during demos.
+    {
+        std::istringstream pre(line);
+        int n = -1;
+        pre >> n;
+        char extra = 0;
+        pre >> extra;
+        if (pre && !extra && n >= 0) {
+            t.cmd  = 'a';
+            t.arg1 = n;
+            return t;
+        }
+    }
     char cmd = 0;
     iss >> cmd;
     if (!iss) return t;
     t.cmd = static_cast<char>(std::tolower(static_cast<unsigned char>(cmd)));
     if (t.cmd == 's' || t.cmd == 'e' || t.cmd == 'w' || t.cmd == 'p'
-        || t.cmd == 'l' || t.cmd == 'r') {
+        || t.cmd == 'l' || t.cmd == 'r' || t.cmd == 'a') {
         iss >> t.arg1;
     } else if (t.cmd == 'u') {
         iss >> t.arg1 >> t.arg2;
@@ -154,7 +171,9 @@ void* player_thread(void* arg) {
         while (sem_wait(&e->turn_sem) != 0 && errno == EINTR) {}
         if (gs->shutdown_flag) break;
 
-        std::printf("\n[ P%d turn — hp=%d/%d sta=%d  drops=%d ] [s N | h | k | e N | u W T | w I | p [N] | l A | r A] (auto-Skip 2s) > ",
+        std::printf("\n[ P%d turn — hp=%d/%d sta=%d  drops=%d ]\n"
+                    "  shortcut: type just an enemy id (e.g. `5`) to auto-attack\n"
+                    "  full: s N | h | k | e N | u W T | w I | p [N] | l A | r A   (auto-Skip 2s)\n> ",
                     e->id, e->hp, e->max_hp, e->stamina, gs->pending_drops_count);
         std::fflush(stdout);
 
@@ -185,6 +204,50 @@ void* player_thread(void* arg) {
                       act.target_id   = tok.arg1; break;
             case 'r': act.type = cr::ActionType::ReleaseArtifact;
                       act.target_id   = tok.arg1; break;
+            case 'a': {
+                // Auto-attack: pick best available action against tok.arg1.
+                // Priority:
+                //   1. Solar Core in inventory + we hold its artifact lock
+                //   2. Lunar Blade in inventory + we hold its artifact lock
+                //   3. Highest-damage non-artifact weapon in inventory
+                //   4. Plain Strike
+                int best_slot = -1;
+                int best_dmg  = -1;
+                pthread_mutex_lock(&gs->resources.mtx);
+                int sc_holder = gs->resources.rows[cr::config::kArtSolarCore].held_by;
+                int lb_holder = gs->resources.rows[cr::config::kArtLunarBlade].held_by;
+                pthread_mutex_unlock(&gs->resources.mtx);
+
+                pthread_mutex_lock(&gs->mtx);
+                for (int si = 0; si < cr::config::kInventorySlots; ++si) {
+                    int wid = e->inventory.slots[si];
+                    if (wid < 0 || wid >= cr::config::kWeaponCount) continue;
+                    const auto& wpn = cr::config::kWeapons[wid];
+                    // Skip stale slots inside a multi-slot weapon (only the
+                    // first slot of a contiguous run is the head).
+                    if (si > 0 && e->inventory.slots[si - 1] == wid) continue;
+                    // Artifact gating: only counted if we hold the lock.
+                    if (wpn.is_artifact) {
+                        if (wid == cr::config::kArtSolarCore  && sc_holder != e->id) continue;
+                        if (wid == cr::config::kArtLunarBlade && lb_holder != e->id) continue;
+                    }
+                    if (wpn.damage > best_dmg) {
+                        best_dmg  = wpn.damage;
+                        best_slot = si;
+                    }
+                }
+                pthread_mutex_unlock(&gs->mtx);
+
+                if (best_slot >= 0) {
+                    act.type        = cr::ActionType::UseWeapon;
+                    act.weapon_slot = best_slot;
+                    act.target_id   = tok.arg1;
+                } else {
+                    act.type      = cr::ActionType::Strike;
+                    act.target_id = tok.arg1;
+                }
+                break;
+            }
             case 'k':
             default:  act.type = cr::ActionType::Skip;       break;
         }
