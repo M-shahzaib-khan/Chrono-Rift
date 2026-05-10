@@ -20,8 +20,7 @@ volatile sig_atomic_t g_term = 0;
 
 void on_term(int) { g_term = 1; }
 
-// SIGUSR1 handler — Spec §5 stun mechanic, mirror of HIP's. Target id
-// for ASP is always an enemy (>= kMaxPlayers).
+
 void on_sigusr1(int) {
     cr::GameState* gs = g_state;
     if (!gs) return;
@@ -157,60 +156,6 @@ void* npc_thread(void* arg) {
     return nullptr;
 }
 
-}  // namespace cr_asp
+}  
 
-int main() {
-    if (!cr_asp::install_signals()) {
-        std::fprintf(stderr, "asp: sigaction failed\n");
-        return 1;
-    }
-    cr::GameState* gs = cr_asp::attach_segment();
-    if (!gs) return 1;
-    cr_asp::g_state = gs;
 
-    if (gs->magic != cr::config::kShmMagic ||
-        gs->version != cr::config::kShmVersion) {
-        std::fprintf(stderr, "asp: header mismatch\n");
-        munmap(gs, cr::config::kShmSize);
-        return 1;
-    }
-
-    pthread_mutex_lock(&gs->mtx);
-    gs->asp_pid = getpid();
-    pid_t arb = gs->arbiter_pid;
-    pthread_mutex_unlock(&gs->mtx);
-
-    std::printf("asp: attached, arbiter=%d asp=%d\n", (int)arb, (int)getpid());
-    std::fflush(stdout);
-
-    if (!cr_asp::wait_phase_running(gs)) goto exit_clean;
-
-    {
-        int m = gs->num_enemies;
-        cr_asp::ThreadArg args[cr::config::kMaxEnemies];
-        pthread_t tids[cr::config::kMaxEnemies];
-        for (int i = 0; i < m; ++i) {
-            args[i] = { gs, i };
-            if (pthread_create(&tids[i], nullptr, cr_asp::npc_thread, &args[i]) != 0) {
-                std::fprintf(stderr, "asp: pthread_create E%d failed\n", i);
-                gs->shutdown_flag = 1;
-                goto exit_clean;
-            }
-        }
-        std::printf("asp: %d npc threads running\n", m);
-        std::fflush(stdout);
-
-        const timespec poll = {0, 100000000L};
-        while (!cr_asp::g_term && !gs->shutdown_flag) {
-            nanosleep(&poll, nullptr);
-        }
-
-        for (int i = 0; i < m; ++i) sem_post(&gs->enemies[i].turn_sem);
-        for (int i = 0; i < m; ++i) pthread_join(tids[i], nullptr);
-    }
-
-exit_clean:
-    munmap(gs, cr::config::kShmSize);
-    std::printf("asp: exit ok\n");
-    return 0;
-}
