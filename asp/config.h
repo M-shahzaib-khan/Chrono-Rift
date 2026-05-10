@@ -1,8 +1,7 @@
 #ifndef CR_COMMON_CONFIG_H
 #define CR_COMMON_CONFIG_H
-
-#include <cstddef>
 #include <cstdint>
+#include <cstddef>
 
 namespace cr {
 
