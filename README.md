@@ -12,15 +12,15 @@ A real-time, turn-based arena battler built in **C++17** as an **Operating Syste
 | Process | Folder | Role |
 |---|---|---|
 | **Arbiter** | `arbiter/` | Owns the game state, resolves actions, renders the arena (SFML) and manages the inventory |
-| **HIP** (Human Input Process) | `hip/` | Reads player input through a ring buffer and submits actions to the arbiter |
-| **ASP** (AI / Enemy Simulation Process) | `asp/` | Drives the enemy side of the battle |
+| **HIP** | `hip/` | Player process: an input-reader thread feeds a ring buffer, with one thread per player submitting actions to the arbiter |
+| **ASP** | `asp/` | Enemy process: drives the enemy side of the battle (frozen with `SIGSTOP` while an Ultimate Ability is active) |
 
 All three share one game-state block (`/dev/shm`) guarded by `pthread` mutexes and POSIX semaphores.
 
 ### OS concepts used
 - POSIX shared memory (`shm_open`, `mmap`)
 - Process synchronization with `pthread_mutex_t` and semaphores
-- Signal handling: `SIGUSR1` stuns a player, `SIGALRM` ends an Ultimate Ability and resumes the enemy process with `SIGCONT`
+- Signal handling: `SIGUSR1` delivers the stun mechanic to a target thread, `SIGALRM` ends an Ultimate Ability and resumes the enemy process with `SIGCONT`
 - Interval timers (`setitimer`) and async-signal-safe handlers
 - Producer/consumer input ring buffer
 
@@ -55,8 +55,8 @@ See `Chrono_Rift_Docker_Guide.docx` for the full walkthrough.
 ## 📁 Project layout
 ```
 arbiter/   game state, rendering, inventory
-hip/       human input process + input ring buffer
-asp/       enemy simulation process
+hip/       player process + input ring buffer
+asp/       enemy process
 assets/    sprites, backgrounds, UI and font
 Makefile   Dockerfile   requirements.txt
 ```
